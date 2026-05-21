@@ -74,7 +74,7 @@ namespace HydroExplorer.Themes.Attached
         {
             if (sender is UIElement element && e.Delta != 0)
             {
-                ScrollViewer scroller = FindVisualChild<ScrollViewer>(element);
+                ScrollViewer? scroller = FindVisualChild<ScrollViewer>(element);
                 if (scroller == null)
                 {
                     return;
