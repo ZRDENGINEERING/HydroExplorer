@@ -62,6 +62,14 @@ namespace HydroExplorer.Helpers
 
 
 
+        // True when the user Shift-clicked a project in the Projects list: rebuild the
+        // map even if that project is already open (a manual full refresh).
+        public static bool ForceMapRebuild { get; set; }
+
+        // Ask the top tab control to show the tab with this header (e.g. "RAS Tables").
+        public static event Action<string>? TopTabRequested;
+        public static void RequestTopTab(string tabHeader) => TopTabRequested?.Invoke(tabHeader);
+
         public static event Action<string>? TopTabChanged;
         public static void RaiseTopTabChanged(string tabHeader) => TopTabChanged?.Invoke(tabHeader);
 
@@ -121,6 +129,10 @@ namespace HydroExplorer.Helpers
 
         // Fires after the user picks a different projects folder, so every project tree
         // (HEC-RAS, HEC-HMS, geometry) can rebuild itself against the new root.
+        // Fires when the user picks (or clears, with "") the project's user geometry overlay.
+        public static event Action<string>? UserGeometryChanged;
+        public static void PublishUserGeometryChanged(string path) => UserGeometryChanged?.Invoke(path);
+
         public static event Action<string>? ProjectsRootChanged;
         public static void PublishProjectsRootChanged(string path) => ProjectsRootChanged?.Invoke(path);
 

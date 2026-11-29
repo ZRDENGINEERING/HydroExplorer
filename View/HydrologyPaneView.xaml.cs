@@ -27,7 +27,9 @@ namespace HydroExplorer.View
 
             EventBus.ProjPathChanged += async path =>
             {
+                HydroExplorer.Utils.SwitchTimer.Mark("Hydrology ProjPathChanged: begin");
                 _lastProjPath = PathHelpers.NormalizeProjKey(path);
+                HydroExplorer.Utils.SwitchTimer.Mark("Hydrology ProjPathChanged: NormalizeProjKey done");
 
                 await Dispatcher.InvokeAsync(() =>
                 {

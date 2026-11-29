@@ -98,6 +98,7 @@ namespace HydroExplorer.View
 
             EventBus.ProjPathChanged += async path =>
             {
+                HydroExplorer.Utils.SwitchTimer.Mark("MapOverView ProjPathChanged: handler entered");
                 await Dispatcher.InvokeAsync(async () =>
                 {
                     try { await ResetMapOverview(path); }
@@ -119,6 +120,8 @@ namespace HydroExplorer.View
 
 
 
+        private static BruTile.ITileSource? _tileSource;
+
         public async Task ResetMapOverview(string projPath = "")
         {
             _resetMapCts?.Cancel();
@@ -126,10 +129,12 @@ namespace HydroExplorer.View
             _resetMapCts = new CancellationTokenSource();
             var token = _resetMapCts.Token;
 
+            HydroExplorer.Utils.SwitchTimer.Mark("MapOverView.ResetMapOverview: begin");
             await Dispatcher.InvokeAsync(() => _mapControl.Opacity = 0);
-            await Task.Delay(100, token);
+            token.ThrowIfCancellationRequested();
 
             await BuildPaths(projPath);
+            HydroExplorer.Utils.SwitchTimer.Mark("MapOverView: BuildPaths done");
 
             try
             {
@@ -138,6 +143,7 @@ namespace HydroExplorer.View
 
                 await GeometryExportCoordinator.ExportShpBndyAsync(
                     settingsRepo, projKey, _pathSubBasins, _pathBNDY, _pathXS);
+                HydroExplorer.Utils.SwitchTimer.Mark("MapOverView: ExportShpBndyAsync done");
 
                 EventBus.PublishGeometryPathsResolved(
                     pathSubBasins: _pathSubBasins ?? string.Empty,
@@ -169,14 +175,16 @@ namespace HydroExplorer.View
 
             _map.Layers.Clear();
 
-            var tileSource = KnownTileSources.Create(
+            // Built once and reused: creating the source on every project switch
+            // was a measurable part of the delay.
+            _tileSource ??= KnownTileSources.Create(
                 KnownTileSource.EsriWorldDarkGrayBase,
                 apiKey: null,
                 persistentCache: new BruTile.Cache.FileCache(
                     Path.Combine(Path.GetTempPath(), "HydroExplorer", "TileCache"),
             "png"));
 
-            _map.Layers.Add(new TileLayer(tileSource));
+            _map.Layers.Add(new TileLayer(_tileSource));
 
             try
             {
@@ -245,9 +253,10 @@ namespace HydroExplorer.View
 
             string srcWkt = File.ReadAllText(Path.ChangeExtension(_path, ".prj"));
 
-            //string srcWkt = GISUtil.FetchWkt(2278);
-            string tgtWkt = GISUtil.FetchWkt(4326);
-            var transform = GISUtil.CreateTransformation(srcWkt, tgtWkt);
+            // Built-in WGS84 target: no epsg.io round trip (which blocked, and threw offline).
+            var srcCs = new ProjNet.CoordinateSystems.CoordinateSystemFactory().CreateFromWkt(srcWkt);
+            var transform = new ProjNet.CoordinateSystems.Transformations.CoordinateTransformationFactory()
+                .CreateFromCoordinateSystems(srcCs, ProjNet.CoordinateSystems.GeographicCoordinateSystem.WGS84);
 
             if (shapeFileProvider.GetExtent() is MRect extent)
             {
@@ -673,7 +682,11 @@ namespace HydroExplorer.View
                         .FirstOrDefault() ?? string.Empty;
                 }
 
-                if (string.IsNullOrEmpty(_pathHdfB) || !File.Exists(_pathHdfB))
+                // Only borrow a plan HDF for B when there is no usable A (so exports still
+                // have a source), and never save it as the project's plan B: that
+                // overwrote a deliberate "None" and made the table show A in the B columns.
+                if ((string.IsNullOrEmpty(_pathHdfB) || !File.Exists(_pathHdfB)) &&
+                    (string.IsNullOrEmpty(_pathHdfA) || !File.Exists(_pathHdfA)))
                 {
                     string projDir = Directory.Exists(projPath)
                         ? projPath
@@ -683,11 +696,6 @@ namespace HydroExplorer.View
                         .FirstOrDefault(f => HdfFileRegex().IsMatch(Path.GetFileName(f)))
                         ?? string.Empty;
 
-                    if (!string.IsNullOrEmpty(_pathHdfB))
-                    {
-                        settings.Projects[settings.ProjPath].HdfPathB = _pathHdfB;
-                        await settingsRepo.SaveSettings(settings);
-                    }
                 }
 
                 if ((string.IsNullOrEmpty(_pathHdfA) || !File.Exists(_pathHdfA)) &&
@@ -697,7 +705,9 @@ namespace HydroExplorer.View
                 if (!string.IsNullOrEmpty(_pathHMS))
                     EventBus.PublishHmsPathChanged(_pathHMS);
 
+                HydroExplorer.Utils.SwitchTimer.Mark("MapOverView.BuildPaths: HDF/HMS paths resolved");
                 _pathSubBasins = FindShapefileByName("basin") ?? string.Empty;
+                HydroExplorer.Utils.SwitchTimer.Mark("MapOverView.BuildPaths: FindShapefileByName done");
 
                 bool canPublish = !string.IsNullOrEmpty(projPath)
                     && ((!string.IsNullOrEmpty(_pathHdfA) && File.Exists(_pathHdfA))
@@ -712,8 +722,10 @@ namespace HydroExplorer.View
                     // BNDY is exported separately in ResetMapOverview, since it
                     // doesn't depend on HDF and must still run for HMS-only
                     // projects even when this canPublish gate is false.
+                    HydroExplorer.Utils.SwitchTimer.Mark("MapOverView.BuildPaths: before ExportAllAsync");
                     await GeometryExportCoordinator.ExportAllAsync(
                         settingsRepo, projPath, _pathHdfA, _pathHdfB, _pathXS, _pathRiver);
+                    HydroExplorer.Utils.SwitchTimer.Mark("MapOverView.BuildPaths: ExportAllAsync done");
                 }
 
                 // Publish always fires once per distinct project — even when
@@ -728,6 +740,7 @@ namespace HydroExplorer.View
 
                 _lastPublishedProjPath = projPath;
 
+                HydroExplorer.Utils.SwitchTimer.Mark("MapOverView.BuildPaths: publishing PathsReady");
                 _mapState.Publish(new ProjectPaths(
                     ProjPath: projPath,
                     PathXS: _pathXS ?? "",

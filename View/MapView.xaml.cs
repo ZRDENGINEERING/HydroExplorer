@@ -44,6 +44,89 @@ namespace HydroExplorer.View
         private string? _pathSubBasins = string.Empty;
         private string? _currentProjPath;
 
+        // Last map view (centre + resolution) per project, so picking a project
+        // from the Projects list brings back where you were instead of re-zooming
+        // to its boundary. _viewProjKey is the project whose view is on screen
+        // (null while a project is loading, so a half-loaded view is never saved).
+        private readonly Dictionary<string, (double X, double Y, double Res)> _savedViews =
+            new(StringComparer.OrdinalIgnoreCase);
+        private string? _viewProjKey;
+        private int _projChangeSeq;
+        private string? _loadingProjKey;
+
+        private string ResolveProjKey(string projPath)
+        {
+            string p = !string.IsNullOrEmpty(projPath) ? projPath
+                     : _mapState.CurrentPaths?.ProjPath ?? _currentProjPath ?? string.Empty;
+            if (string.IsNullOrEmpty(p)) return string.Empty;
+            try { return PathHelpers.NormalizeProjKey(p); } catch { return p; }
+        }
+
+        private void SaveCurrentView(bool flushNow = false)
+        {
+            if (string.IsNullOrEmpty(_viewProjKey)) return;
+            var vp = _map.Navigator.Viewport;
+            if (vp.Width <= 0 || vp.Height <= 0 || vp.Resolution <= 0) return;
+            var view = (vp.CenterX, vp.CenterY, vp.Resolution);
+            _savedViews[_viewProjKey] = view;
+            SchedulePersistView(_viewProjKey, view, flushNow);
+        }
+
+        private CancellationTokenSource? _persistViewCts;
+
+        // Writes the view into the project's json after the map has been still
+        // for a moment (or immediately when leaving a project).
+        private void SchedulePersistView(string key, (double X, double Y, double Res) view, bool flushNow)
+        {
+            _persistViewCts?.Cancel();
+            _persistViewCts = new CancellationTokenSource();
+            var token = _persistViewCts.Token;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    if (!flushNow) await Task.Delay(1500, token);
+                    token.ThrowIfCancellationRequested();
+                    await _settingsRepo.UpdateSettings(settings =>
+                    {
+                        var proj = FindProjectSettings(settings, key);
+                        if (proj == null) return;
+                        proj.MapView = new SavedMapView { CenterX = view.X, CenterY = view.Y, Resolution = view.Res };
+                    });
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"Persist map view error: {ex.Message}");
+                }
+            });
+        }
+
+        private static ProjectSettings? FindProjectSettings(UserSettings settings, string key)
+        {
+            if (settings.Projects.TryGetValue(key, out var p)) return p;
+            foreach (var kv in settings.Projects)
+                if (string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(PathHelpers.NormalizeProjKey(kv.Key), key, StringComparison.OrdinalIgnoreCase))
+                    return kv.Value;
+            return null;
+        }
+
+        private async Task LoadSavedViewAsync(string key)
+        {
+            if (key.Length == 0 || _savedViews.ContainsKey(key)) return;
+            try
+            {
+                var settings = await _settingsRepo.GetSettings();
+                if (FindProjectSettings(settings, key)?.MapView is { Resolution: > 0 } m)
+                    _savedViews[key] = (m.CenterX, m.CenterY, m.Resolution);
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"Load saved map view error: {ex.Message}");
+            }
+        }
+
         private GageResult? _currentGage;
 
         private static readonly Color _colorLblBackGround = new(236, 210, 1, 150);
@@ -59,6 +142,40 @@ namespace HydroExplorer.View
         private readonly SelectionViewModel _selectionVm;
         private readonly WritableLayer _highlightLayer;
         private CancellationTokenSource? _resetMapCts;
+        private bool _initialLoadDone;
+
+        // ── User geometry overlay (Geometry tab > Active Paths) ──────────────
+        private List<string> _userGeomPaths = [];
+        private int _userGeomVersion;
+        private int? _userGeomFallbackEpsg;
+
+        // ── Live refresh (plan change / recompute) ──────────────────────────
+        private readonly PlotViewModel _plotVm;
+        private readonly HdfFileMonitor _hdfMonitor;
+        private CancellationTokenSource? _xsRefreshCts;
+
+        // ── Cross-section lookups (rebuilt with the XS layer) ───────────────
+        // Kept in map (EPSG:3857) coordinates so selection, zoom, and the
+        // "visible on map" table filter never have to re-read the shapefile.
+        private sealed record XsItem(
+            string Rs,
+            string Key,
+            NetTopologySuite.Geometries.LineString Geom,
+            NetTopologySuite.Geometries.Envelope Env);
+
+        private readonly List<XsItem> _xsItems = [];
+
+        // ── Visible-station publishing (drives the table filter) ────────────
+        private readonly System.Windows.Threading.DispatcherTimer _viewportTimer;
+        private (double X, double Y, double Res, double W, double H) _lastViewport;
+        private bool _visibleDirty = true;
+
+        // ── Map click selection ─────────────────────────────────────────────
+        private System.Windows.Point? _mouseDownPos;
+
+        // Label offset is in screen pixels; flip to +1 if labels land on the
+        // wrong side of a vertical cross section.
+        private const double LabelOffsetYSign = -1;
 
 
         public MapView()
@@ -102,19 +219,97 @@ namespace HydroExplorer.View
             _map.Widgets.Clear();
             Content = _mapControl;
 
+            _plotVm = App.ServiceProvider.GetRequiredService<PlotViewModel>();
+            _plotVm.PropertyChanged += OnPlotVmPropertyChanged;
+
+            _hdfMonitor = App.ServiceProvider.GetRequiredService<HdfFileMonitor>();
+            _hdfMonitor.FileChanged += OnHdfFileChanged;
+
+            // Click (not drag) on a cross section selects it.
+            _mapControl.PreviewMouseLeftButtonDown += (s, e) => _mouseDownPos = e.GetPosition(_mapControl);
+            _mapControl.PreviewMouseLeftButtonUp += OnMapMouseUp;
+            _mapControl.PreviewKeyDown += (s, e) =>
+            {
+                if (e.Key == System.Windows.Input.Key.Escape) ClearSelection();
+            };
+
+            // Poll the viewport (cheap: 5 doubles) rather than depend on a
+            // Mapsui event, and only while the map is actually on screen.
+            _viewportTimer = new System.Windows.Threading.DispatcherTimer(
+                System.Windows.Threading.DispatcherPriority.Background)
+            { Interval = TimeSpan.FromMilliseconds(200) };
+            _viewportTimer.Tick += (_, _) => CheckViewport();
+            IsVisibleChanged += (_, e) =>
+            {
+                if ((bool)e.NewValue) _viewportTimer.Start(); else _viewportTimer.Stop();
+            };
+
+            // This view is created once and re-hosted each time the RAS Tables tab is
+            // shown (see TabMainView), so Loaded fires on every return. Only do the
+            // initial build the first time.
             Loaded += async (s, e) =>
             {
+                if (IsVisible) _viewportTimer.Start();
+
+                if (_initialLoadDone) return;
+                _initialLoadDone = true;
+
                 if (_mapState.CurrentPaths == null)
                     await ResetMapView();
             };
 
             EventBus.ProjPathChanged += async path =>
             {
+                // A newer project pick makes any older, still-waiting fallback obsolete.
+                int seq = Interlocked.Increment(ref _projChangeSeq);
+
+                // Switching to a different project: its file paths arrive a moment
+                // later via PathsReady, which does the real reset. Resetting now would
+                // only redraw with the previous project's paths and get cancelled.
+                // Fall back to resetting here if PathsReady never comes.
+                bool sameProject = string.Equals(ResolveProjKey(path), ResolveProjKey(_currentProjPath ?? string.Empty),
+                                                 StringComparison.OrdinalIgnoreCase);
+
+                // Re-selecting the project that is already on the map: nothing about it
+                // changed, so keep the map (and its zoom) and just refresh the cross
+                // sections. Shift-click in the Projects list forces a full rebuild.
+                if (sameProject && !EventBus.ForceMapRebuild && _viewProjKey != null &&
+                    _map.Layers.FindLayer("XS").Any())
+                {
+                    HydroExplorer.Utils.SwitchTimer.Mark("MapView: same project re-selected, map kept");
+                    _ = RefreshXsLayerAsync();
+                    return;
+                }
+
+                if (!sameProject)
+                {
+                    string target = ResolveProjKey(path);
+                    await Task.Delay(3000);
+                    if (seq != Volatile.Read(ref _projChangeSeq))
+                        return;   // superseded by a later pick - resetting now would show the OLD project
+                    if (string.Equals(ResolveProjKey(_currentProjPath ?? string.Empty), target,
+                                      StringComparison.OrdinalIgnoreCase))
+                        return;   // PathsReady handled it
+                }
+
                 await Dispatcher.InvokeAsync(async () =>
                 {
                     try { await ResetMapView(path); }
                     catch (OperationCanceledException) { }
                     catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"ResetMap error: {ex.Message}"); }
+                });
+            };
+
+            EventBus.UserGeometryChanged += path =>
+            {
+                Dispatcher.InvokeAsync(async () =>
+                {
+                    // Files were added or removed: re-read the project's list. 'path' holds
+                    // the file(s) just picked ('|'-separated), so only those can pop an error.
+                    await LoadUserGeometrySettingsAsync();
+                    await AddLayerUserGeometryAsync(notifyUser: true, justPicked: path);
+                    KeepHighlightOnTop();
+                    _mapControl.Refresh();
                 });
             };
 
@@ -137,6 +332,7 @@ namespace HydroExplorer.View
                     try
                     {
                         _pathHdfA = hdfPathA;
+                        _hdfMonitor.Watch(hdfPathA); // so a recompute refreshes the 2D layer
                         await UpdateLayer2DResults(hdfPathA);
                         _mapControl.Refresh();
                     }
@@ -147,11 +343,9 @@ namespace HydroExplorer.View
                 });
             };
 
-            Unloaded += (s, e) =>
-            {
-                _mapState.PathsReady -= OnPathsReady;
-                EventBus.MapOverViewReady -= OnMapOverViewReady;
-            };
+            // No Unloaded unsubscribe: the view lives for the whole app session
+            // (leaving the tab is not the end of its life), and keeps listening so
+            // the map is already current when the tab is shown again.
 
             _mapState.PathsReady += OnPathsReady;
             if (_mapState.CurrentPaths != null)
@@ -166,6 +360,7 @@ namespace HydroExplorer.View
         {
             //System.Diagnostics.Debug.WriteLine($"MapView.OnPathsReady FIRED");
 
+            HydroExplorer.Utils.SwitchTimer.Mark("MapView.OnPathsReady fired");
             if (paths.ProjPath == _currentProjPath)
             {
                 //System.Diagnostics.Debug.WriteLine("MapView.OnPathsReady: same project, skipping reset.");
@@ -200,6 +395,7 @@ namespace HydroExplorer.View
                     _pathBNDY = paths.PathBNDY;
                     _pathHdfA = paths.PathHdfA;
                     _pathHdfB = paths.PathHdfB;
+                    _hdfMonitor.Watch(_pathHdfA);
                     _pathHMS = paths.PathHMS;
                     _pathSubBasins = paths.PathSubBasins;
 
@@ -220,6 +416,8 @@ namespace HydroExplorer.View
         }
 
 
+        private static BruTile.ITileSource? _tileSource;
+
         public async Task ResetMapView(string projPath = "")
         {
             _resetMapCts?.Cancel();
@@ -227,33 +425,55 @@ namespace HydroExplorer.View
             _resetMapCts = new CancellationTokenSource();
             var token = _resetMapCts.Token;
 
+            // Remember where the project being left was looking, then stop
+            // saving until the next project's view is in place.
+            HydroExplorer.Utils.SwitchTimer.Mark("MapView.ResetMapView: begin");
+            SaveCurrentView(flushNow: true);
+            _viewProjKey = null;
+            _loadingProjKey = ResolveProjKey(projPath);
+
             await Dispatcher.InvokeAsync(() => _mapControl.Opacity = 0);
-            await Task.Delay(100, token);
+            token.ThrowIfCancellationRequested();
 
             _map.Layers.Clear();
             _map.Layers.Add(CreateDarkBackdropLayer());
 
-            var tileSource = KnownTileSources.Create(
+            // Built once and reused: creating the source on every project switch
+            // was a measurable part of the delay.
+            _tileSource ??= KnownTileSources.Create(
                 KnownTileSource.BingHybrid,
                 apiKey: null,
                 persistentCache: new BruTile.Cache.FileCache(_tileCachePath, "png"));
 
-            var lyr_bing = new TileLayer(tileSource) { Opacity = 0 };
+            var lyr_bing = new TileLayer(_tileSource) { Opacity = 0 };
             _map.Layers.Add(lyr_bing);
 
             try
             {
+                HydroExplorer.Utils.SwitchTimer.Mark("MapView.ResetMapView: tile layers added");
                 await AddLayerShpTXCnty();
                 await AddLayerShpBndy();
                 await AddLayerShpProjects();
+                HydroExplorer.Utils.SwitchTimer.Mark("MapView.ResetMapView: county/boundary/projects layers done");
 
                 var plotVm = App.ServiceProvider.GetRequiredService<PlotViewModel>();
+
+                // The table loads first; make sure its data is in before drawing the XS
+                // layer (otherwise this would draw the previous project's cross sections).
+                await Task.WhenAny(plotVm.DataLoadTask, Task.Delay(5000, token));
+                token.ThrowIfCancellationRequested();
+
                 if (plotVm.WselData != null)
                     await AddLayerShpXS(plotVm.WselData);
                 else
                     System.Diagnostics.Debug.WriteLine("ResetMapView: WselData null — skipping XS layer.");
 
+                HydroExplorer.Utils.SwitchTimer.Mark("MapView.ResetMapView: XS layer done");
                 await AddLayerShpRiver();
+                HydroExplorer.Utils.SwitchTimer.Mark("MapView.ResetMapView: river layer done");
+
+                await LoadUserGeometrySettingsAsync();
+                await AddLayerUserGeometryAsync(notifyUser: false);
 
                 // Isolated from the rest of map setup: a failure reading 2D
                 // results (untested against real files as of this patch) must
@@ -268,21 +488,27 @@ namespace HydroExplorer.View
                         $"UpdateLayer2DResults (ResetMapView) failed — leaving map otherwise intact:\n{ex2d}");
                 }
 
+                HydroExplorer.Utils.SwitchTimer.Mark("MapView.ResetMapView: 2D results done");
                 AddLayerGage();
                 _map.Layers.Add(_highlightLayer);
 
                 await InitView();
+                HydroExplorer.Utils.SwitchTimer.Mark("MapView.ResetMapView: InitView done");
             }
             catch (OperationCanceledException) { return; }
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine($"ResetMap error: {ex.Message}");
+                // The map was hidden at the start of the reset; don't leave it that way.
+                await Dispatcher.InvokeAsync(() => _mapControl.Opacity = 1);
                 return;
             }
 
             await Dispatcher.InvokeAsync(() => _mapControl.Refresh());
-            await WaitForTilesAsync(token, timeoutMs: 800);
+            // Tiles stream in on their own; the map-level fade below hides the pop-in,
+            // so don't hold the reveal for them (each wait could burn up to 800 ms).
             await FadeInTileLayerAsync(token);
+            HydroExplorer.Utils.SwitchTimer.Mark("MapView.ResetMapView: tile fade done");
 
             await Dispatcher.InvokeAsync(() =>
             {
@@ -297,37 +523,134 @@ namespace HydroExplorer.View
 
         private async Task InitView()
         {
-            string? centerPath = Path.Exists(_pathBNDY) ? _pathBNDY
-                               : Path.Exists(_pathXS) ? _pathXS
-                               : null;
-
-            //System.Diagnostics.Debug.WriteLine(
-            //    $"InitView: centerPath='{centerPath}' (_pathBNDY='{_pathBNDY}' exists={Path.Exists(_pathBNDY)}, _pathXS='{_pathXS}' exists={Path.Exists(_pathXS)})");
-
-
             await WaitForStableSizeAsync();
+            await WaitForViewportAsync();
+            await LoadSavedViewAsync(_loadingProjKey ?? string.Empty);
 
             await Dispatcher.InvokeAsync(() =>
             {
-                if (centerPath == null)
+                string key = _loadingProjKey ?? string.Empty;
+                var vp0 = _map.Navigator.Viewport;
+                if (key.Length > 0 && _savedViews.TryGetValue(key, out var saved))
                 {
-                    var (cx, cy) = SphericalMercator.FromLonLat(-99.0, 31.0);
-                    _map.Navigator.CenterOnAndZoomTo(new MPoint(cx, cy), 3000);
+                    System.Diagnostics.Debug.WriteLine(
+                        $"[InitView] key='{key}' RESTORING saved view x={saved.X:F0} y={saved.Y:F0} res={saved.Res:F2} (viewport {vp0.Width:F0}x{vp0.Height:F0})");
+                    _map.Navigator.CenterOnAndZoomTo(new MPoint(saved.X, saved.Y), saved.Res);
+                    _viewProjKey = key;
                     _mapControl.Refresh();
+                    LogViewportLater("restored");
                     return;
                 }
 
-                var shapeFileProvider = new ShapeFile(centerPath, true);
+                _viewProjKey = key.Length > 0 ? key : null;
 
-                double[] zoomToCoords = MapOverView.ReprojectHelper(centerPath);
+                // Fit the project's real extent (boundary, else cross sections, else
+                // river) instead of centring at a fixed scale; try each in turn so one
+                // unreadable file can't leave the map unzoomed.
+                MRect? box = null;
+                foreach (var candidate in new[] { _pathBNDY, _pathXS, _PathRiver })
+                {
+                    box = TryGetExtentMercator(candidate);
+                    if (box != null) break;
+                }
 
-                var (x, y) = SphericalMercator.FromLonLat(zoomToCoords[0], zoomToCoords[1]);
+                if (box == null)
+                {
+                    var (cx, cy) = SphericalMercator.FromLonLat(-99.0, 31.0);
+                    _map.Navigator.CenterOnAndZoomTo(new MPoint(cx, cy), 3000);
+                }
+                else if (box.Width <= 0 || box.Height <= 0)
+                {
+                    _map.Navigator.CenterOnAndZoomTo(box.Centroid, 350);
+                }
+                else
+                {
+                    _map.Navigator.ZoomToBox(box);
+                }
 
-                _map.Navigator.CenterOn(x, y);
-                _map.Navigator.ZoomTo(350);
-
+                System.Diagnostics.Debug.WriteLine(
+                    $"[InitView] key='{key}' fit extent={(box == null ? "none (default)" : box.ToString())} " +
+                    $"bndy='{_pathBNDY}' exists={File.Exists(_pathBNDY)} (viewport {vp0.Width:F0}x{vp0.Height:F0})");
                 _mapControl.Refresh();
+                LogViewportLater("fitted");
             });
+        }
+
+        // Diagnostic: shows whether something moves the view after InitView sets it.
+        private void LogViewportLater(string what)
+        {
+            var vp = _map.Navigator.Viewport;
+            System.Diagnostics.Debug.WriteLine(
+                $"[InitView] {what}: now x={vp.CenterX:F0} y={vp.CenterY:F0} res={vp.Resolution:F2}");
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(800);
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    var v = _map.Navigator.Viewport;
+                    System.Diagnostics.Debug.WriteLine(
+                        $"[InitView] {what}: +800ms x={v.CenterX:F0} y={v.CenterY:F0} res={v.Resolution:F2}");
+                });
+            });
+        }
+
+        /// <summary>
+        /// Extent of a shapefile in Web Mercator (padded 10%), or null if it can't be
+        /// read. Uses the shapefile's own .prj and a built-in WGS84 target, so no
+        /// network call - the old route fetched WKT from epsg.io and, offline, threw
+        /// and left the map unzoomed.
+        /// </summary>
+        private static MRect? TryGetExtentMercator(string? shpPath)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(shpPath) || !File.Exists(shpPath)) return null;
+                string prj = Path.ChangeExtension(shpPath, ".prj");
+                if (!File.Exists(prj)) return null;
+
+                var provider = new ShapeFile(shpPath, true);
+                MRect? e;
+                try { e = provider.GetExtent(); }
+                finally { (provider as IDisposable)?.Dispose(); }
+                if (e == null) return null;
+
+                var src = new ProjNet.CoordinateSystems.CoordinateSystemFactory()
+                    .CreateFromWkt(File.ReadAllText(prj));
+                var tf = new CoordinateTransformationFactory().CreateFromCoordinateSystems(
+                    src, ProjNet.CoordinateSystems.GeographicCoordinateSystem.WGS84);
+
+                double minX = double.MaxValue, minY = double.MaxValue;
+                double maxX = double.MinValue, maxY = double.MinValue;
+                foreach (var (px, py) in new[] { (e.MinX, e.MinY), (e.MaxX, e.MinY), (e.MinX, e.MaxY), (e.MaxX, e.MaxY) })
+                {
+                    var ll = tf.MathTransform.Transform([px, py]);
+                    if (double.IsNaN(ll[0]) || double.IsNaN(ll[1]) ||
+                        double.IsInfinity(ll[0]) || double.IsInfinity(ll[1])) return null;
+                    var (mx, my) = SphericalMercator.FromLonLat(ll[0], ll[1]);
+                    minX = Math.Min(minX, mx); maxX = Math.Max(maxX, mx);
+                    minY = Math.Min(minY, my); maxY = Math.Max(maxY, my);
+                }
+
+                double padX = (maxX - minX) * 0.1, padY = (maxY - minY) * 0.1;
+                return new MRect(minX - padX, minY - padY, maxX + padX, maxY + padY);
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"TryGetExtentMercator('{shpPath}') failed: {ex.Message}");
+                return null;
+            }
+        }
+
+        // The control can report a size before the map's viewport has it; zooming then
+        // silently does nothing. Wait (briefly) until the viewport is real.
+        private async Task WaitForViewportAsync()
+        {
+            for (int i = 0; i < 100; i++)
+            {
+                var vp = _map.Navigator.Viewport;
+                if (vp.Width > 0 && vp.Height > 0) return;
+                await Task.Delay(30);
+            }
         }
 
 
@@ -390,23 +713,6 @@ namespace HydroExplorer.View
         {
             if (!Path.Exists(_pathXS)) return;
 
-            var xsLayer = new WritableLayer
-            {
-                Name = "XS",
-                Tag = new OverViewLayerData { IsMapInfoLayer = true }
-            };
-
-            using var reader = new NetTopologySuite.IO.ShapefileDataReader(
-                _pathXS, NetTopologySuite.Geometries.GeometryFactory.Default);
-
-            var header = reader.DbaseHeader;
-            int staIdx = -1;
-            for (int i = 0; i < header.Fields.Length; i++)
-            {
-                if (header.Fields[i].Name.Contains("RS", StringComparison.OrdinalIgnoreCase))
-                { staIdx = i + 1; break; }
-            }
-
             var factory = NetTopologySuite.Geometries.GeometryFactory.Default;
 
             var wselIndex = new Dictionary<string, WSELTableOxy>(StringComparer.OrdinalIgnoreCase);
@@ -416,51 +722,306 @@ namespace HydroExplorer.View
                 wselIndex.TryAdd(key, w);
             }
 
-            while (reader.Read())
+            var lineFeatures = new List<IFeature>();
+            var labelFeatures = new List<IFeature>();
+            var items = new List<XsItem>();
+
+            using (var reader = new NetTopologySuite.IO.ShapefileDataReader(_pathXS, factory))
             {
-                var geom = reader.Geometry;
-                var rs = staIdx >= 0 ? reader.GetString(staIdx)?.Trim() : null;
+                var header = reader.DbaseHeader;
+                int staIdx = -1;
+                for (int i = 0; i < header.Fields.Length; i++)
+                {
+                    if (header.Fields[i].Name.Contains("RS", StringComparison.OrdinalIgnoreCase))
+                    { staIdx = i + 1; break; }
+                }
 
-                var coords = geom.Coordinates
-                    .Select(c =>
+                while (reader.Read())
+                {
+                    var geom = reader.Geometry;
+                    var rs = staIdx >= 0 ? reader.GetString(staIdx)?.Trim() : null;
+
+                    var coords = geom.Coordinates
+                        .Select(c =>
+                        {
+                            var (px, py) = SphericalMercator.FromLonLat(c.X, c.Y);
+                            return new NetTopologySuite.Geometries.Coordinate(px, py);
+                        })
+                        .ToArray();
+                    if (coords.Length < 2) continue;
+
+                    var projectedGeom = factory.CreateLineString(coords);
+                    var feature = new GeometryFeature { Geometry = projectedGeom };
+                    feature["RS"] = rs;
+
+                    var lineColor = wselIndex.TryGetValue(rs ?? string.Empty, out var match) && match.DELTA > 0
+                        ? new Color(220, 50, 50, 255)
+                        : new Color(50, 205, 50, 255);
+
+                    feature.Styles.Add(new VectorStyle
                     {
-                        var (px, py) = SphericalMercator.FromLonLat(c.X, c.Y);
-                        return new NetTopologySuite.Geometries.Coordinate(px, py);
-                    })
-                    .ToArray();
+                        Line = new Pen(lineColor, 0),
+                        Outline = new Pen(lineColor, 0.5),
+                        Fill = null,
+                        Opacity = 0.85f
+                    });
 
-                var projectedGeom = factory.CreateLineString(coords);
-                var feature = new GeometryFeature { Geometry = projectedGeom };
-                feature["RS"] = rs;
+                    lineFeatures.Add(feature);
 
-                var lineColor = wselIndex.TryGetValue(rs ?? string.Empty, out var match) && match.DELTA > 0
-                    ? new Color(220, 50, 50, 255)
-                    : new Color(50, 205, 50, 255);
+                    if (string.IsNullOrEmpty(rs)) continue;
 
-                feature.Styles.Add(new VectorStyle
-                {
-                    Line = new Pen(lineColor, 0),
-                    Outline = new Pen(lineColor, 0.5),
-                    Fill = null,
-                    Opacity = 0.85f
-                });
-
-                feature.Styles.Add(new LabelStyle
-                {
-                    LabelColumn = "RS",
-                    ForeColor = Color.White,
-                    BackColor = new Brush(new Color(0, 0, 0, 150)),
-                    CornerRounding = 2,
-                    Font = new Font { FontFamily = "Arial", Size = 6, Bold = false },
-                    HorizontalAlignment = LabelStyle.HorizontalAlignmentEnum.Left,
-                    VerticalAlignment = LabelStyle.VerticalAlignmentEnum.Center,
-                    MaxVisible = 5,
-                    Offset = new Offset { X = 0, Y = 0 }
-                });
-
-                xsLayer.Add(feature);
+                    items.Add(new XsItem(rs, MapStateService.StationKey(rs), projectedGeom, projectedGeom.EnvelopeInternal));
+                    labelFeatures.Add(BuildXsLabelFeature(rs, coords[0], coords[^1]));
+                }
             }
-            _map.Layers.Add(xsLayer);
+
+            // Update the layers in place when they already exist (plan change /
+            // recompute) so the rest of the layer stack, and the view, are untouched.
+            var xsLayer = _map.Layers.FindLayer("XS").FirstOrDefault() as WritableLayer;
+            if (xsLayer == null)
+            {
+                xsLayer = new WritableLayer
+                {
+                    Name = "XS",
+                    Tag = new OverViewLayerData { IsMapInfoLayer = true }
+                };
+                _map.Layers.Add(xsLayer);
+            }
+            else xsLayer.Clear();
+
+            var labelLayer = _map.Layers.FindLayer("XSLabels").FirstOrDefault() as WritableLayer;
+            if (labelLayer == null)
+            {
+                // Style = null: the layer's default point style is what drew a big
+                // white dot at every label position. Labels only.
+                labelLayer = new WritableLayer { Name = "XSLabels", Style = null };
+                _map.Layers.Add(labelLayer);
+            }
+            else labelLayer.Clear();
+
+            xsLayer.AddRange(lineFeatures);
+            labelLayer.AddRange(labelFeatures);
+            xsLayer.DataHasChanged();
+            labelLayer.DataHasChanged();
+
+            _xsItems.Clear();
+            _xsItems.AddRange(items);
+            _mapState.KnownStations = new HashSet<string>(items.Select(i => i.Key), StringComparer.OrdinalIgnoreCase);
+            _visibleDirty = true; // re-publish which stations are on screen
+        }
+
+
+        /// <summary>
+        /// A label sits just past the downstream-right end of the cross section,
+        /// pushed outward along the section's own direction so the text reads as
+        /// an extension of the line (Mapsui labels can't be rotated, so this is
+        /// the closest we can get to "aligned with the XS").
+        /// </summary>
+        private static GeometryFeature BuildXsLabelFeature(
+            string rs, NetTopologySuite.Geometries.Coordinate first, NetTopologySuite.Geometries.Coordinate last)
+        {
+            double dx = last.X - first.X;
+            double dy = last.Y - first.Y;
+            double len = Math.Sqrt(dx * dx + dy * dy);
+            double ux = len > 0 ? dx / len : 1;
+            double uy = len > 0 ? dy / len : 0;
+
+            // Approximate label box (Arial 6pt + padding) in screen pixels, then
+            // move its centre far enough along (ux, uy) to clear the line end.
+            double boxW = rs.Length * 4.0 + 6;
+            double boxH = 10;
+            double reachX = Math.Abs(ux) > 1e-6 ? boxW / 2 / Math.Abs(ux) : double.MaxValue;
+            double reachY = Math.Abs(uy) > 1e-6 ? boxH / 2 / Math.Abs(uy) : double.MaxValue;
+            double r = Math.Min(reachX, reachY) + 2;
+
+            var feature = new GeometryFeature
+            {
+                Geometry = NetTopologySuite.Geometries.GeometryFactory.Default.CreatePoint(
+                    new NetTopologySuite.Geometries.Coordinate(last.X, last.Y))
+            };
+            feature["RS"] = rs;
+
+            // Belt and braces with Style = null on the layer: an explicit, invisible
+            // symbol so nothing is ever drawn at the label's anchor point.
+            feature.Styles.Add(new SymbolStyle { SymbolScale = 0, Opacity = 0 });
+
+            feature.Styles.Add(new LabelStyle
+            {
+                LabelColumn = "RS",
+                ForeColor = Color.White,
+                BackColor = new Brush(new Color(0, 0, 0, 150)),
+                CornerRounding = 2,
+                Font = new Font { FontFamily = "Arial", Size = 6, Bold = false },
+                HorizontalAlignment = LabelStyle.HorizontalAlignmentEnum.Center,
+                VerticalAlignment = LabelStyle.VerticalAlignmentEnum.Center,
+                MaxVisible = 5,
+                Offset = new Offset { X = ux * r, Y = LabelOffsetYSign * uy * r }
+            });
+            return feature;
+        }
+
+
+        // ── User geometry overlay ────────────────────────────────────────────
+
+        private async Task LoadUserGeometrySettingsAsync()
+        {
+            try
+            {
+                var settings = await _settingsRepo.GetSettings();
+                if (!string.IsNullOrEmpty(settings.LastProjPath) &&
+                    settings.Projects.TryGetValue(settings.LastProjPath, out var proj))
+                {
+                    _userGeomPaths = proj.GetUserGeometryPaths();
+                    _userGeomFallbackEpsg = proj.SourceEpsg;
+                }
+                else _userGeomPaths = [];
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"LoadUserGeometrySettingsAsync error: {ex.Message}");
+            }
+        }
+
+
+        private void KeepHighlightOnTop()
+        {
+            _map.Layers.Remove(_highlightLayer);
+            _map.Layers.Add(_highlightLayer);
+        }
+
+
+        /// <summary>
+        /// (Re)builds one overlay layer per user geometry file, or just removes them when
+        /// none are set. A bad file is reported to the user only when they just picked it
+        /// (<paramref name="justPicked"/>), not on every project open.
+        /// </summary>
+        private async Task AddLayerUserGeometryAsync(bool notifyUser, string? justPicked = null)
+        {
+            int version = Interlocked.Increment(ref _userGeomVersion);
+
+            foreach (var old in _map.Layers.Where(l => l.Name != null && l.Name.StartsWith("USER_GEOMETRY")).ToList())
+            {
+                _map.Layers.Remove(old);
+                (old as IDisposable)?.Dispose();
+            }
+
+            var picked = (justPicked ?? string.Empty).Split('|', StringSplitOptions.RemoveEmptyEntries);
+            int? fallbackEpsg = _userGeomFallbackEpsg;
+
+            int index = 0;
+            foreach (var path in _userGeomPaths.ToList())
+            {
+                if (!File.Exists(path)) continue;
+                int layerIndex = index++;
+
+                try
+                {
+                    // File read, reprojection (including a blocking CRS lookup) and
+                    // feature styling are all off the UI thread.
+                    var features = await Task.Run(() =>
+                    {
+                        var result = UserGeometryReader.ReadAsLonLat(path, fallbackEpsg);
+                        if (result.Truncated)
+                            System.Diagnostics.Debug.WriteLine(
+                                $"User geometry: '{Path.GetFileName(path)}' truncated to {UserGeometryReader.MaxFeatures} features.");
+                        return BuildUserGeometryFeatures(result.Geometries);
+                    });
+
+                    // The list changed while this was loading; the newer call owns the layers.
+                    if (version != Volatile.Read(ref _userGeomVersion)) return;
+
+                    string name = $"USER_GEOMETRY_{layerIndex}";
+                    // Style = null: without it the layer's default style draws a large white dot
+                    // under every point; the per-feature styles are the only ones wanted.
+                    var inner = new MemoryLayer { Name = name, Features = features, Style = null };
+                    _map.Layers.Add(new RasterizingTileLayer(inner) { Name = name });
+
+                    System.Diagnostics.Debug.WriteLine(
+                        $"User geometry: added {features.Count} features from '{Path.GetFileName(path)}'.");
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"User geometry load failed for '{path}':\n{ex}");
+                    if (notifyUser && picked.Contains(path, StringComparer.OrdinalIgnoreCase))
+                        MessageBox.Show($"{Path.GetFileName(path)}: {ex.Message}", "User Geometry",
+                            MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
+            }
+        }
+
+
+        // Defaults: points are a red star when the file holds a single feature, otherwise
+        // small muted yellow diamonds; polygons use the boundary colour at 40% opacity
+        // (60% transparent); lines are orange.
+        private static List<IFeature> BuildUserGeometryFeatures(List<NetTopologySuite.Geometries.Geometry> lonLatGeoms)
+        {
+            var areaFill = new Brush(new Color(_vecBNDYColor.R, _vecBNDYColor.G, _vecBNDYColor.B, 102));
+            var areaLine = new Pen(_vecBNDYColor, 2);
+            var lineColor = new Pen(new Color(255, 165, 0, 255), 2);
+            bool single = lonLatGeoms.Count == 1;
+
+            var features = new List<IFeature>(lonLatGeoms.Count);
+            foreach (var g in lonLatGeoms)
+            {
+                var projected = UserGeometryReader.MapCoordinates(g, c =>
+                {
+                    var (x, y) = SphericalMercator.FromLonLat(c.X, c.Y);
+                    return new NetTopologySuite.Geometries.Coordinate(x, y);
+                });
+
+                var feature = new GeometryFeature { Geometry = projected };
+
+                switch (projected)
+                {
+                    case NetTopologySuite.Geometries.LineString:
+                    case NetTopologySuite.Geometries.MultiLineString:
+                        feature.Styles.Add(new VectorStyle { Line = lineColor });
+                        break;
+
+                    case NetTopologySuite.Geometries.Polygon:
+                    case NetTopologySuite.Geometries.MultiPolygon:
+                        feature.Styles.Add(new VectorStyle { Fill = areaFill, Outline = areaLine });
+                        break;
+
+                    case NetTopologySuite.Geometries.Point:
+                    case NetTopologySuite.Geometries.MultiPoint:
+                        foreach (var st in PointStyles(single)) feature.Styles.Add(st);
+                        break;
+
+                    case NetTopologySuite.Geometries.GeometryCollection:
+                        feature.Styles.Add(new VectorStyle { Fill = areaFill, Outline = areaLine, Line = lineColor });
+                        foreach (var st in PointStyles(single)) feature.Styles.Add(st);
+                        break;
+
+                }
+
+                features.Add(feature);
+            }
+            return features;
+
+            static IEnumerable<IStyle> PointStyles(bool singleFeature)
+            {
+                if (singleFeature)
+                {
+                    // Eight-point star: two squares, one turned 45 degrees.
+                    var red = new Brush(new Color(220, 30, 30, 255));
+                    var edge = new Pen(Color.Black, 1);
+                    yield return new SymbolStyle { SymbolType = SymbolType.Rectangle, SymbolScale = 0.5, Fill = red, Outline = edge };
+                    yield return new SymbolStyle { SymbolType = SymbolType.Rectangle, SymbolScale = 0.5, SymbolRotation = 45, Fill = red, Outline = edge };
+                }
+                else
+                {
+                    // Small, low-key diamond.
+                    yield return new SymbolStyle
+                    {
+                        SymbolType = SymbolType.Rectangle,
+                        SymbolScale = 0.35,
+                        SymbolRotation = 45,
+                        Fill = new Brush(new Color(215, 190, 90, 220)),
+                        Outline = new Pen(new Color(90, 75, 20, 255), 1)
+                    };
+                }
+            }
         }
 
 
@@ -886,102 +1447,309 @@ namespace HydroExplorer.View
         }
 
 
-        private void OnMapTapped(object? sender, MapEventArgs e)
+        // ── Selection: map click → table, table → map ───────────────────────
+
+        private void OnMapMouseUp(object sender, System.Windows.Input.MouseButtonEventArgs e)
         {
-            var xsLayer = _map.Layers.FindLayer("XS").FirstOrDefault();
-            if (xsLayer == null) return;
+            if (_mouseDownPos is not { } down) return;
+            _mouseDownPos = null;
 
-            var mapInfo = _mapControl.GetMapInfo(e.ScreenPosition, [xsLayer]);
-            if (mapInfo?.Feature is not GeometryFeature feature) return;
+            var up = e.GetPosition(_mapControl);
+            if (Math.Abs(up.X - down.X) > 4 || Math.Abs(up.Y - down.Y) > 4) return; // a pan, not a click
 
-            var rs = feature["RS"]?.ToString();
-            if (string.IsNullOrEmpty(rs)) return;
+            _mapControl.Focus(); // so Esc reaches this control
 
-            _selectionVm.SelectedRiverSta = rs;
+            // Click a cross section to select it (Ctrl+click adds or removes it from the
+            // selection); click on empty map deselects, unless Ctrl is held.
+            bool ctrl = System.Windows.Input.Keyboard.Modifiers.HasFlag(System.Windows.Input.ModifierKeys.Control);
+            if (!SelectStationAt(up, ctrl) && !ctrl) ClearSelection();
+        }
+
+
+        private void ClearSelection()
+        {
+            if (_selectionVm.SelectedStations.Count == 0) return;
+
+            // Table deselects its rows; OnSelectionChanged clears the highlight.
+            _selectionVm.SetSelection([], null, 0, SelectionSource.Map);
+        }
+
+
+        private bool SelectStationAt(System.Windows.Point p, bool additive)
+        {
+            var vp = _map.Navigator.Viewport;
+            if (_xsItems.Count == 0 || vp.Resolution <= 0) return false;
+
+            // Screen (DIPs) → map units. The map is never rotated.
+            double wx = vp.CenterX + (p.X - vp.Width / 2) * vp.Resolution;
+            double wy = vp.CenterY - (p.Y - vp.Height / 2) * vp.Resolution;
+            double tol = 8 * vp.Resolution;
+
+            var pt = NetTopologySuite.Geometries.GeometryFactory.Default.CreatePoint(
+                new NetTopologySuite.Geometries.Coordinate(wx, wy));
+
+            XsItem? best = null;
+            double bestDist = tol;
+            foreach (var item in _xsItems)
+            {
+                if (wx < item.Env.MinX - tol || wx > item.Env.MaxX + tol ||
+                    wy < item.Env.MinY - tol || wy > item.Env.MaxY + tol) continue;
+
+                double d = item.Geom.Distance(pt);
+                if (d <= bestDist) { best = item; bestDist = d; }
+            }
+            if (best == null) return false;
+
+            var row = _plotVm.WselData?.FirstOrDefault(w => MapStateService.StationKey(w.RiverSta) == best.Key);
+            // Publish the TABLE's spelling of the station so its row is found.
+            string sta = row?.RiverSta ?? best.Rs;
+
+            if (additive)
+            {
+                var current = _selectionVm.SelectedStations.ToList();
+                int at = current.FindIndex(s => MapStateService.StationKey(s) == best.Key);
+                if (at >= 0) current.RemoveAt(at); else current.Add(sta);
+                _selectionVm.SetSelection(current, current.LastOrDefault(), row?.DELTA ?? 0, SelectionSource.Map);
+            }
+            else
+            {
+                _selectionVm.SetSelection([sta], sta, row?.DELTA ?? 0, SelectionSource.Map);
+            }
+            return true;
         }
 
 
         private void OnSelectionChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
         {
-            if (e.PropertyName == nameof(SelectionViewModel.SelectedRiverSta))
-                ZoomToStation(_selectionVm.SelectedRiverSta, _selectionVm.SelectedDelta);
+            if (e.PropertyName != nameof(SelectionViewModel.SelectedStations)) return;
+
+            var stations = _selectionVm.SelectedStations.ToList();
+
+            if (stations.Count == 0)
+            {
+                // Deselected (click off, Esc, or the table row was cleared).
+                Dispatcher.InvokeAsync(() =>
+                {
+                    _highlightLayer.Clear();
+                    _highlightLayer.DataHasChanged();
+                    _mapControl.Refresh();
+                });
+                return;
+            }
+
+            // A selection that came from clicking the map is highlighted but must
+            // not move the view; one from the table brings the section(s) into view.
+            HighlightStations(stations, zoom: _selectionVm.Source == SelectionSource.Table);
         }
 
 
-        private void ZoomToStation(string? riverSta, double delta)
+        private void HighlightStations(IReadOnlyList<string> stations, bool zoom)
         {
-            if (string.IsNullOrEmpty(riverSta)) return;
-            if (!Path.Exists(_pathXS)) return;
+            var items = new List<XsItem>();
+            foreach (var sta in stations)
+            {
+                string key = MapStateService.StationKey(sta);
+                var item = _xsItems.FirstOrDefault(x => x.Key == key);
+                if (item == null)
+                    System.Diagnostics.Debug.WriteLine(
+                        $"HighlightStations: no cross section on the map for station '{sta}' (key '{key}').");
+                else
+                    items.Add(item);
+            }
+            if (items.Count == 0) return;
 
             try
             {
-                using var reader = new NetTopologySuite.IO.ShapefileDataReader(
-                    _pathXS, NetTopologySuite.Geometries.GeometryFactory.Default);
+                var highlightColor = new Color(255, 255, 0, 230);
 
-                var header = reader.DbaseHeader;
-                int staIdx = -1;
-                for (int i = 0; i < header.Fields.Length; i++)
+                _mapControl.Dispatcher.Invoke(() =>
                 {
-                    if (header.Fields[i].Name.Contains("RS", StringComparison.OrdinalIgnoreCase))
-                    { staIdx = i + 1; break; }
-                }
-
-                if (staIdx == -1) return;
-
-                while (reader.Read())
-                {
-                    var val = reader.GetString(staIdx)?.Trim();
-                    if (val != riverSta?.Trim()) continue;
-
-                    try
+                    _highlightLayer.Style = new VectorStyle
                     {
-                        var geom = reader.Geometry;
-                        var centroid = geom.Centroid;
-                        var (x, y) = SphericalMercator.FromLonLat(centroid.X, centroid.Y);
-                        var factory = NetTopologySuite.Geometries.GeometryFactory.Default;
+                        Line = new Pen(highlightColor, 2),
+                        Outline = new Pen(highlightColor, 2),
+                        Fill = null,
+                        Opacity = 0.75f
+                    };
 
-                        var coords = geom.Coordinates
-                            .Select(c =>
-                            {
-                                var (px, py) = SphericalMercator.FromLonLat(c.X, c.Y);
-                                return new NetTopologySuite.Geometries.Coordinate(px, py);
-                            })
-                            .ToArray();
+                    _highlightLayer.Clear();
+                    foreach (var item in items)
+                        _highlightLayer.Add(new GeometryFeature { Geometry = item.Geom });
+                    _highlightLayer.DataHasChanged();
 
-                        var projectedGeom = factory.CreateLineString(coords);
-                        var feature = new GeometryFeature { Geometry = projectedGeom };
-                        var highlightColor = new Color(255, 255, 0, 100);
-
-                        _mapControl.Dispatcher.Invoke(() =>
-                        {
-                            _highlightLayer.Style = new VectorStyle
-                            {
-                                Line = new Pen(highlightColor, 2),
-                                Outline = new Pen(highlightColor, 2),
-                                Fill = null,
-                                Opacity = 0.6f
-                            };
-
-                            _highlightLayer.Clear();
-                            _highlightLayer.Add(feature);
-                            _highlightLayer.DataHasChanged();
-                            _map.Navigator.CenterOn(x, y);
-                            _map.Navigator.ZoomTo(1);
-                            _mapControl.Refresh();
-                        });
-                    }
-                    catch (Exception innerEx)
+                    if (zoom)
                     {
-                        System.Diagnostics.Debug.WriteLine($"ZoomToStation inner error: {innerEx.Message}");
+                        if (items.Count == 1) ZoomToXs(items[0]);
+                        else ZoomToSelection(items);
                     }
-                    return;
-                }
+
+                    _mapControl.Refresh();
+                });
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"ZoomToStation error: {ex.Message}");
+                System.Diagnostics.Debug.WriteLine($"HighlightStations error: {ex.Message}");
             }
         }
+
+
+        /// <summary>
+        /// Several sections selected: only move the view if one of them is off screen,
+        /// and then fit them all (with some margin) so adding a row never jerks the map
+        /// while everything is already visible.
+        /// </summary>
+        private void ZoomToSelection(List<XsItem> items)
+        {
+            var vp = _map.Navigator.Viewport;
+            if (vp.Width <= 0 || vp.Height <= 0 || vp.Resolution <= 0) return;
+
+            double hw = vp.Width * vp.Resolution / 2;
+            double hh = vp.Height * vp.Resolution / 2;
+            var view = new NetTopologySuite.Geometries.Envelope(
+                vp.CenterX - hw, vp.CenterX + hw, vp.CenterY - hh, vp.CenterY + hh);
+
+            var all = new NetTopologySuite.Geometries.Envelope();
+            bool allInView = true;
+            foreach (var item in items)
+            {
+                all.ExpandToInclude(item.Env);
+                if (!view.Contains(item.Env)) allInView = false;
+            }
+            if (allInView) return;
+
+            double padX = Math.Max(all.Width * 0.2, 10 * vp.Resolution);
+            double padY = Math.Max(all.Height * 0.2, 10 * vp.Resolution);
+            _map.Navigator.ZoomToBox(new MRect(
+                all.MinX - padX, all.MinY - padY, all.MaxX + padX, all.MaxY + padY));
+        }
+
+
+        /// <summary>
+        /// Centres on the section and frames it so it spans about a third of the
+        /// smaller window dimension - enough surrounding context to see its
+        /// neighbours. Never zooms OUT from a view that is already closer.
+        /// (This used to be a fixed resolution of 1, which put a typical section
+        /// well off the edge of the map.)
+        /// </summary>
+        private void ZoomToXs(XsItem item)
+        {
+            var vp = _map.Navigator.Viewport;
+            var c = item.Geom.Centroid;
+
+            double target;
+            if (vp.Width > 0 && vp.Height > 0)
+            {
+                double fit = Math.Max(item.Geom.Length, 1) / (0.35 * Math.Min(vp.Width, vp.Height));
+                target = Math.Max(fit, 0.5);
+                if (vp.Resolution > 0) target = Math.Min(vp.Resolution, target);
+            }
+            else target = 5;
+
+            _map.Navigator.CenterOnAndZoomTo(new MPoint(c.X, c.Y), target);
+        }
+
+
+        // ── Which stations are on screen (feeds the table filter) ───────────
+
+        private void CheckViewport()
+        {
+            var vp = _map.Navigator.Viewport;
+            if (vp.Width <= 0 || vp.Height <= 0 || vp.Resolution <= 0) return;
+
+            var cur = (vp.CenterX, vp.CenterY, vp.Resolution, vp.Width, vp.Height);
+            if (cur != _lastViewport) SaveCurrentView();
+            if (cur == _lastViewport && !_visibleDirty) return;
+            _lastViewport = cur;
+            _visibleDirty = false;
+
+            if (_xsItems.Count == 0)
+            {
+                _mapState.PublishVisibleStations(null); // nothing to filter by - show everything
+                return;
+            }
+
+            double hw = vp.Width * vp.Resolution / 2;
+            double hh = vp.Height * vp.Resolution / 2;
+            var view = new NetTopologySuite.Geometries.Envelope(
+                vp.CenterX - hw, vp.CenterX + hw, vp.CenterY - hh, vp.CenterY + hh);
+
+            var visible = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var item in _xsItems)
+                if (view.Intersects(item.Env)) visible.Add(item.Key);
+
+            _mapState.PublishVisibleStations(visible);
+        }
+
+
+        // ── Live refresh: plan change / recompute ───────────────────────────
+
+        private void OnPlotVmPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+        {
+            // WselData is replaced whenever the plan, profile, or the HDF on disk
+            // changes (PlotViewModel reloads for all three), so it is the single
+            // signal the 1D layer needs.
+            if (e.PropertyName == nameof(PlotViewModel.WselData))
+                _ = RefreshXsLayerAsync();
+        }
+
+
+        private async Task RefreshXsLayerAsync()
+        {
+            _xsRefreshCts?.Cancel();
+            var cts = _xsRefreshCts = new CancellationTokenSource();
+
+            try
+            {
+                await Task.Delay(400, cts.Token); // coalesce [] -> data, and bursts of reloads
+
+                await Dispatcher.InvokeAsync(async () =>
+                {
+                    // No XS layer yet means a full ResetMapView is still building
+                    // the map; it reads the same data, so there is nothing to refresh.
+                    if (!_map.Layers.FindLayer("XS").Any()) return;
+
+                    var data = _plotVm.WselData;
+                    if (data == null) return;
+
+                    await AddLayerShpXS(data);
+                    _mapControl.Refresh();
+                });
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"MapView.RefreshXsLayer error: {ex.Message}");
+            }
+        }
+
+
+        private void OnHdfFileChanged(string path)
+        {
+            if (string.IsNullOrEmpty(_pathHdfA)) return;
+            if (!string.Equals(Path.GetFullPath(path), Path.GetFullPath(_pathHdfA), StringComparison.OrdinalIgnoreCase))
+                return;
+
+            // 1D data is refreshed through PlotViewModel (see OnPlotVmPropertyChanged);
+            // the 2D results layer reads the HDF directly, so refresh it here.
+            Dispatcher.InvokeAsync(async () =>
+            {
+                try
+                {
+                    await UpdateLayer2DResults(_pathHdfA);
+                    _mapControl.Refresh();
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"MapView 2D refresh after recompute failed:\n{ex}");
+                }
+            });
+        }
+
+
+
+
+
+
 
 
         private Task AddLayerShpProjects()
@@ -1148,10 +1916,6 @@ namespace HydroExplorer.View
         {
             var tileLayer = _map.Layers.OfType<TileLayer>().FirstOrDefault();
             if (tileLayer == null) return;
-
-            tileLayer.Opacity = 0;
-            await Dispatcher.InvokeAsync(() => _mapControl.Refresh());
-            await WaitForTilesAsync(token, timeoutMs: 800);
 
             //const int steps = 20;
             //const int intervalMs = 32;

@@ -60,6 +60,31 @@ namespace HydroExplorer.Helpers
         public string SpatialXsPath { get; set; } = string.Empty;
         public string SpatialRiverPath { get; set; } = string.Empty;
 
+        // User-supplied overlay (shp / gpkg / geojson / kml) drawn on the map.
+        // Any number of files; UserGeometryPath is the old single-file field, read for
+        // migration only (see GetUserGeometryPaths / SetUserGeometryPaths).
+        public List<string> UserGeometryPaths { get; set; } = [];
+        public string UserGeometryPath { get; set; } = string.Empty;
+
+        public List<string> GetUserGeometryPaths()
+        {
+            var list = new List<string>(UserGeometryPaths);
+            if (!string.IsNullOrEmpty(UserGeometryPath) &&
+                !list.Contains(UserGeometryPath, StringComparer.OrdinalIgnoreCase))
+                list.Insert(0, UserGeometryPath);
+            return list;
+        }
+
+        public void SetUserGeometryPaths(List<string> paths)
+        {
+            UserGeometryPaths = paths;
+            UserGeometryPath = string.Empty;
+        }
+
+        // Last map view for this project (Web Mercator centre + resolution),
+        // restored when the project is reopened.
+        public SavedMapView? MapView { get; set; } = null;
+
         public int? SourceEpsg { get; set; } = null;
         public bool NhdBoundaryDeclined { get; set; } = false;
 
@@ -83,6 +108,14 @@ namespace HydroExplorer.Helpers
     }
 
 
+    public class SavedMapView
+    {
+        public double CenterX { get; set; }
+        public double CenterY { get; set; }
+        public double Resolution { get; set; }
+    }
+
+
     public class GeometryPathEntry
     {
         public string ShpPath { get; set; } = string.Empty;
@@ -98,6 +131,13 @@ namespace HydroExplorer.Helpers
         Task<UserSettings> GetSettings();
         Task<UserSettings> GetSettingsFresh();
         Task SaveSettings(UserSettings userSettings);
+
+        /// <summary>
+        /// Applies <paramref name="change"/> to the shared settings instance and
+        /// saves, all under the repo's lock, so concurrent writers can't lose
+        /// each other's changes.
+        /// </summary>
+        Task UpdateSettings(Action<UserSettings> change);
     }
 
 
@@ -123,6 +163,7 @@ namespace HydroExplorer.Helpers
 
         private readonly Lock _lock = new();
         private UserSettings? _cache;
+        private DateTime _diskStamp = DateTime.MinValue;   // file write time our cache matches
 
         public Task<UserSettings> GetSettings()
         {
@@ -153,14 +194,25 @@ namespace HydroExplorer.Helpers
 
                 _cache = JsonSerializer.Deserialize<UserSettings>(stream)
                     ?? throw new InvalidOperationException("Can't deserialize user settings");
+                _diskStamp = File.GetLastWriteTimeUtc(_settingsFilePath);
 
                 return Task.FromResult(_cache);
             }
         }
 
+        // This app is the only writer of the file, so the cached instance is always
+        // current. Every caller must get that SAME instance: handing out a fresh copy
+        // let two callers edit different objects and the last save silently dropped
+        // the other's changes. Only a change made to the file from outside the app
+        // (hand edit) causes a reload.
         public Task<UserSettings> GetSettingsFresh()
         {
-            lock (_lock) { _cache = null; }
+            lock (_lock)
+            {
+                if (_cache != null && File.Exists(_settingsFilePath) &&
+                    File.GetLastWriteTimeUtc(_settingsFilePath) != _diskStamp)
+                    _cache = null;
+            }
             return GetSettings();
         }
 
@@ -174,23 +226,40 @@ namespace HydroExplorer.Helpers
             return Task.CompletedTask;
         }
 
+        public async Task UpdateSettings(Action<UserSettings> change)
+        {
+            var settings = await GetSettings();
+            lock (_lock)
+            {
+                change(settings);
+                _cache = settings;
+                SaveSettingsInternal(settings);
+            }
+        }
+
         private void SaveSettingsInternal(UserSettings userSettings)
         {
             if (!Directory.Exists(_settingsFolderPath))
                 Directory.CreateDirectory(_settingsFolderPath);
 
+            // Serialise first (retrying if another thread is mid-edit of a collection),
+            // then replace the file in one step so a crash can't leave it half-written.
+            string json = string.Empty;
+            for (int i = 0; ; i++)
+            {
+                try { json = JsonSerializer.Serialize(userSettings); break; }
+                catch (InvalidOperationException) when (i < 4) { Thread.Sleep(20); }
+            }
+
             const int maxRetries = 3;
+            string tmp = _settingsFilePath + ".tmp";
             for (int i = 0; i < maxRetries; i++)
             {
                 try
                 {
-                    using var stream = new FileStream(
-                        _settingsFilePath,
-                        FileMode.Create,
-                        FileAccess.Write,
-                        FileShare.None);
-
-                    JsonSerializer.Serialize(stream, userSettings);
+                    File.WriteAllText(tmp, json);
+                    File.Move(tmp, _settingsFilePath, overwrite: true);
+                    _diskStamp = File.GetLastWriteTimeUtc(_settingsFilePath);
                     return;
                 }
                 catch (IOException) when (i < maxRetries - 1)

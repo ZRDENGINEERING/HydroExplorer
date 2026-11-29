@@ -155,16 +155,22 @@ namespace HydroExplorer.ViewModel.TabItem
 
             EventBus.ProjPathChanged += async path =>
             {
+                HydroExplorer.Utils.SwitchTimer.Mark("TabInfo ProjPathChanged: begin");
                 await LoadRecentProjectsAsync();
+                HydroExplorer.Utils.SwitchTimer.Mark("TabInfo ProjPathChanged: LoadRecentProjectsAsync done");
                 System.Windows.Application.Current.Dispatcher.Invoke(() =>
                     PopulateProjectInfo(path));
+                HydroExplorer.Utils.SwitchTimer.Mark("TabInfo ProjPathChanged: PopulateProjectInfo done");
             };
 
             EventBus.ProjPathSelected += async path =>
             {
+                HydroExplorer.Utils.SwitchTimer.Mark("TabInfo ProjPathSelected: begin");
                 await LoadRecentProjectsAsync();
+                HydroExplorer.Utils.SwitchTimer.Mark("TabInfo ProjPathSelected: LoadRecentProjectsAsync done");
                 System.Windows.Application.Current.Dispatcher.Invoke(() =>
                     PopulateProjectInfo(path));
+                HydroExplorer.Utils.SwitchTimer.Mark("TabInfo ProjPathSelected: PopulateProjectInfo done");
             };
 
             EventBus.RunPathSelected += async path =>
@@ -258,7 +264,9 @@ namespace HydroExplorer.ViewModel.TabItem
 
             try
             {
-                await Task.Delay(200, token);
+                EventBus.ForceMapRebuild = System.Windows.Input.Keyboard.Modifiers.HasFlag(System.Windows.Input.ModifierKeys.Shift);
+                HydroExplorer.Utils.SwitchTimer.Start("OpenRecentProject " + entry.Key);
+                await Task.Delay(50, token);   // brief debounce for rapid clicks
                 if (token.IsCancellationRequested) return;
 
                 var settings = await SettingsRepo!.GetSettings();
@@ -289,9 +297,13 @@ namespace HydroExplorer.ViewModel.TabItem
                 settings.ProjName = proj.ProjName;
                 await SettingsRepo.SaveSettings(settings);
 
+                HydroExplorer.Utils.SwitchTimer.Mark("OpenRecentProject: settings saved, publishing events");
                 EventBus.PublishProjPath(entry.Key);
+                HydroExplorer.Utils.SwitchTimer.Mark("OpenRecentProject: ProjPathSelected handlers returned");
                 EventBus.PublishProjPathChanged(entry.Key);
+                HydroExplorer.Utils.SwitchTimer.Mark("OpenRecentProject: ProjPathChanged handlers returned");
                 EventBus.PublishRecentProjectSelected(entry.Key);
+                HydroExplorer.Utils.SwitchTimer.Mark("OpenRecentProject: events published (handlers ran to first await)");
 
                 await LoadRecentProjectsAsync(entry.Key);
 

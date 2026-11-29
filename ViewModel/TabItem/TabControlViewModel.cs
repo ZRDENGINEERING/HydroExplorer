@@ -56,6 +56,14 @@ namespace HydroExplorer.ViewModel.TabItem
 
             SelectedTab = Tabs[0];
             EventBus.RaiseTopTabChanged("Info");
+
+            EventBus.TopTabRequested += header =>
+                System.Windows.Application.Current.Dispatcher.Invoke(() =>
+                {
+                    var tab = Tabs.FirstOrDefault(t => t.Header == header);
+                    if (tab != null && !ReferenceEquals(tab, SelectedTab))
+                        SelectedTab = tab;
+                });
         }
     }
 }

@@ -109,6 +109,12 @@ namespace HydroExplorer.ViewModel
 
         // ── Reach data ───────────────────────────────────────────────────────
         private List<WSELTableOxy>? _wselData = [];
+        /// <summary>
+        /// The most recent project-change data load, so the map can wait for the
+        /// table data (which is quicker) before drawing the cross-section layer.
+        /// </summary>
+        public Task DataLoadTask { get; private set; } = Task.CompletedTask;
+
         public List<WSELTableOxy>? WselData
         {
             get => _wselData;
@@ -153,7 +159,11 @@ namespace HydroExplorer.ViewModel
 
                 try
                 {
-                    await LoadDataAsync(path, token).ConfigureAwait(false);
+                    HydroExplorer.Utils.SwitchTimer.Mark("PlotViewModel: LoadDataAsync begin");
+                    var loadTask = LoadDataAsync(path, token);
+                    DataLoadTask = loadTask;
+                    await loadTask.ConfigureAwait(false);
+                    HydroExplorer.Utils.SwitchTimer.Mark("PlotViewModel: LoadDataAsync done");
                 }
                 catch (OperationCanceledException)
                 {
@@ -203,6 +213,147 @@ namespace HydroExplorer.ViewModel
 
 
         private readonly SemaphoreSlim _reloadLock = new(1, 1);
+
+        // ── Selected cross section marker on the profile plot ────────────────
+        private const string SelectedXsTag = "SelectedXS";
+        private SelectionViewModel? _selectionVm;
+        private HashSet<string> _selectedStationKeys = [];
+        private List<WSELTableOxy> _plottedRows = [];
+
+        private void EnsureSelectionHook()
+        {
+            if (_selectionVm != null) return;
+            try
+            {
+                _selectionVm = App.ServiceProvider.GetRequiredService<SelectionViewModel>();
+                _selectionVm.PropertyChanged += OnSelectionVmChanged;
+                _selectedStationKeys = _selectionVm.SelectedStations.Select(MapStateService.StationKey).ToHashSet();
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"PlotViewModel.EnsureSelectionHook error: {ex.Message}");
+            }
+        }
+
+        private void OnSelectionVmChanged(object? sender, PropertyChangedEventArgs e)
+        {
+            if (e.PropertyName != nameof(SelectionViewModel.SelectedStations)) return;
+
+            _selectedStationKeys = (_selectionVm?.SelectedStations ?? [])
+                .Select(MapStateService.StationKey).ToHashSet();
+
+            Application.Current.Dispatcher.InvokeAsync(() =>
+            {
+                foreach (var model in new[] { PlotModel, PlotModelChartsTab })
+                {
+                    if (model == null) continue;
+                    ApplySelectedStationMarker(model);
+                    model.InvalidatePlot(false);
+                }
+            });
+        }
+
+        /// <summary>
+        /// Draws (or removes) a yellow vertical line and dot at the selected cross
+        /// section. Does nothing visible if that station isn't in the plotted
+        /// reaches. Annotations are rebuilt with every plot, so this is re-applied
+        /// after each RefreshPlot as well as on selection changes.
+        /// </summary>
+        private void ApplySelectedStationMarker(PlotModel model)
+        {
+            foreach (var old in model.Annotations.Where(a => Equals(a.Tag, SelectedXsTag)).ToList())
+                model.Annotations.Remove(old);
+
+            if (_selectedStationKeys.Count == 0) return;
+
+            foreach (var row in _plottedRows.Where(r => _selectedStationKeys.Contains(MapStateService.StationKey(r.RiverSta))))
+            {
+                var cleaned = row.RiverSta?.Replace(",", "").Replace("*", "").Trim();
+                if (!double.TryParse(cleaned, System.Globalization.NumberStyles.Any,
+                        System.Globalization.CultureInfo.InvariantCulture, out double sta)) continue;
+
+                double y = _plotMode == PlotMode.BOnly ? row.WSElevB : row.WSElevA;
+
+                model.Annotations.Add(new LineAnnotation
+                {
+                    Type = LineAnnotationType.Vertical,
+                    X = sta,
+                    Color = OxyColors.Gold,
+                    StrokeThickness = 2,
+                    LineStyle = LineStyle.Solid,
+                    Layer = AnnotationLayer.AboveSeries,
+                    Tag = SelectedXsTag
+                });
+
+                if (!double.IsNaN(y))
+                {
+                    model.Annotations.Add(new PointAnnotation
+                    {
+                        X = sta,
+                        Y = y,
+                        Shape = MarkerType.Circle,
+                        Size = 5,
+                        Fill = OxyColors.Gold,
+                        Stroke = OxyColors.Black,
+                        StrokeThickness = 1,
+                        Layer = AnnotationLayer.AboveSeries,
+                        Tag = SelectedXsTag
+                    });
+                }
+            }
+        }
+
+        // ── Recompute detection ──────────────────────────────────────────────
+        // This ViewModel owns WselData, so it also owns reloading it when the HDF
+        // changes on disk. It used to be the DataGridView's job, which meant a
+        // recompute while another tab was showing was missed (the grid is torn
+        // down and rebuilt as tabs change). The map and table both react to
+        // WselData changing, so a single reload here refreshes both.
+        private HdfFileMonitor? _hdfMonitor;
+        private string? _trackedHdfA;
+        private string? _trackedHdfB;
+
+        private void TrackHdfFiles(string? hdfA, string? hdfB)
+        {
+            _trackedHdfA = hdfA;
+            _trackedHdfB = hdfB;
+
+            try
+            {
+                if (_hdfMonitor == null)
+                {
+                    _hdfMonitor = App.ServiceProvider.GetRequiredService<HdfFileMonitor>();
+                    _hdfMonitor.FileChanged += OnHdfFileChangedOnDisk;
+                }
+
+                _hdfMonitor.Watch(hdfA);
+                _hdfMonitor.Watch(hdfB);
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"PlotViewModel.TrackHdfFiles error: {ex.Message}");
+            }
+        }
+
+        private static bool SamePath(string a, string? b) =>
+            !string.IsNullOrEmpty(b) &&
+            string.Equals(Path.GetFullPath(a), Path.GetFullPath(b), StringComparison.OrdinalIgnoreCase);
+
+        private async void OnHdfFileChangedOnDisk(string path)
+        {
+            if (!SamePath(path, _trackedHdfA) && !SamePath(path, _trackedHdfB)) return;
+
+            try
+            {
+                System.Diagnostics.Debug.WriteLine(
+                    $"PlotViewModel: HDF changed on disk - reloading '{Path.GetFileName(path)}'");
+                await ReloadDataAsync(_trackedHdfA ?? string.Empty, _trackedHdfB ?? string.Empty);
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"PlotViewModel HDF-changed reload error: {ex.Message}");
+            }
+        }
 
         /// <summary>
         /// Forces a fresh HDF re-read even if data was already loaded — used
@@ -313,6 +464,12 @@ namespace HydroExplorer.ViewModel
                 var hdfPathB = overrideHdfPathB ?? project.HdfPathB;
                 var proName = overrideProName ?? project.ProName;
 
+                // Plan B set to "None" must never read as plan A: a B that points at the
+                // same file as A (left behind by older auto-fill) means "no B".
+                if (!string.IsNullOrEmpty(hdfPathB) &&
+                    string.Equals(hdfPathB, hdfPathA, StringComparison.OrdinalIgnoreCase))
+                    hdfPathB = string.Empty;
+
                 token.ThrowIfCancellationRequested();
 
                 bool hasA = !string.IsNullOrEmpty(hdfPathA) && File.Exists(hdfPathA);
@@ -346,6 +503,8 @@ namespace HydroExplorer.ViewModel
                 {
                     effectiveB = null;
                 }
+
+                TrackHdfFiles(effectiveA, effectiveB);
 
                 token.ThrowIfCancellationRequested();
 
@@ -454,10 +613,15 @@ namespace HydroExplorer.ViewModel
                 // PlotView (anywhere, however it's wired) is still transitioning
                 // off the old instance. Mutating in place means no PlotView ever
                 // needs to re-attach, so that whole failure mode is impossible.
+                EnsureSelectionHook();
+                _plottedRows = selectedData;
+
                 PopulatePlot(PlotModel, selectedData, _plotMode);
+                ApplySelectedStationMarker(PlotModel);
                 PlotModel.InvalidatePlot(true);
 
                 PopulatePlot(PlotModelChartsTab, selectedData, _plotMode);
+                ApplySelectedStationMarker(PlotModelChartsTab);
                 PlotModelChartsTab.InvalidatePlot(true);
 
                 await SaveSelectedReachAsync();

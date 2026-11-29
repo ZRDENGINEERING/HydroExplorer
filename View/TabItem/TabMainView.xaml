@@ -21,7 +21,7 @@
         </Grid.ColumnDefinitions>
 
         <!-- Map Pane -->
-        <view:MapView Grid.Column="0" Grid.Row="0" Margin="2,2,0,2"/>
+        <ContentControl x:Name="MapContainer" Grid.Column="0" Grid.Row="0" Margin="2,2,0,2"/>
 
         <!-- Splitter -->
         <GridSplitter Grid.Column="1" Grid.Row="0" Width="5" 

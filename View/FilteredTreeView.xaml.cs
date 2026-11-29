@@ -79,11 +79,14 @@ namespace HydroExplorer.View
 
             EventBus.ProjPathChanged += async path =>
             {
+                HydroExplorer.Utils.SwitchTimer.Mark("Tree ProjPathChanged: begin");
                 var settings = await _settingsRepo.GetSettings();
                 string targetPath = ResolveTargetPath(settings);
+                HydroExplorer.Utils.SwitchTimer.Mark("Tree ProjPathChanged: ResolveTargetPath done");
 
                 await Dispatcher.InvokeAsync(async () =>
                 {
+                    HydroExplorer.Utils.SwitchTimer.Mark("Tree ProjPathChanged: UI part begin");
                     string normalizedPath = PathHelpers.NormalizeProjKey(settings.LastProjPath);
 
                     if (FileExtensionFilter == ".prj" && !string.IsNullOrEmpty(normalizedPath))
@@ -103,6 +106,7 @@ namespace HydroExplorer.View
 
             EventBus.RecentProjectSelected += async path =>
             {
+                HydroExplorer.Utils.SwitchTimer.Mark("Tree RecentProjectSelected: begin");
                 var settings = await _settingsRepo.GetSettingsFresh();
                 string targetPath = string.Empty;
 

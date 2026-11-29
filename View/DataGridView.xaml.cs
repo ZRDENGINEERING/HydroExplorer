@@ -16,6 +16,15 @@ namespace HydroExplorer.View
         public PlotViewModel PlotVm { get; } = App.ServiceProvider.GetRequiredService<PlotViewModel>();
         private readonly SelectionViewModel _selectionVm;
         private readonly HdfFileMonitor _hdfMonitor;
+        private readonly MapStateService _mapState;
+
+        // List only the stations whose cross sections are on screen in the map.
+        private bool _filterToMap = true;
+        // Set while we change the selection ourselves (restoring it after a
+        // re-filter, or mirroring a map click) so it isn't echoed back out as
+        // a new user selection - that would make the map zoom again.
+        private bool _suppressRowSelectionEvent;
+        private bool _ready;
 
         private List<WSELTableOxy> _allWselData = [];
 
@@ -43,6 +52,9 @@ namespace HydroExplorer.View
 
             _hdfMonitor = App.ServiceProvider.GetRequiredService<HdfFileMonitor>();
             _hdfMonitor.FileChanged += OnHdfFileChangedOnDisk;
+
+            _mapState = App.ServiceProvider.GetRequiredService<MapStateService>();
+            _mapState.VisibleStationsChanged += OnVisibleStationsChanged;
 
             PlotVm.PropertyChanged += OnPlotVmPropertyChanged;
 
@@ -120,10 +132,23 @@ namespace HydroExplorer.View
                 EventBus.HdfPathChanged -= OnHdfPathChanged;
                 EventBus.ProfileChanged -= OnProfileChanged;
                 _hdfMonitor.FileChanged -= OnHdfFileChangedOnDisk;
+                _mapState.VisibleStationsChanged -= OnVisibleStationsChanged;
                 // Intentionally NOT calling _hdfMonitor.Unwatch/UnwatchAll here —
                 // HdfFileMonitor is a shared singleton and other views (e.g.
                 // MapOverView) may still depend on watches for these same paths.
             };
+
+            _ready = true;
+        }
+
+        private void OnVisibleStationsChanged()
+            => Dispatcher.InvokeAsync(ApplyReachFilter);
+
+        private void ChkMapOnly_Changed(object sender, RoutedEventArgs e)
+        {
+            if (!_ready) return; // fires once during InitializeComponent
+            _filterToMap = chkMapOnly.IsChecked == true;
+            ApplyReachFilter();
         }
 
         /// <summary>
@@ -142,11 +167,10 @@ namespace HydroExplorer.View
                 System.Diagnostics.Debug.WriteLine($"DataGridView: HDF changed on disk — reloading '{Path.GetFileName(path)}'");
                 await LoadDataGrid(fresh: true);
 
-                // LoadDataGrid only refreshes settings/paths/headers — the actual
-                // WSEL rows come from PlotVm.WselData, which is cached behind a
-                // one-time _dataLoaded guard. Force a fresh HDF read so the new
-                // data actually flows through OnPlotVmPropertyChanged into the grid.
-                await PlotVm.ReloadDataAsync();
+                // The WSEL rows themselves are reloaded by PlotViewModel, which
+                // watches the same files (so it also works while this grid is not
+                // on screen); the new data reaches the grid through
+                // OnPlotVmPropertyChanged.
             });
         }
 
@@ -250,19 +274,35 @@ namespace HydroExplorer.View
 
         private void OnSelectionChanged(object? sender, PropertyChangedEventArgs e)
         {
-            if (e.PropertyName != nameof(SelectionViewModel.SelectedRiverSta)) return;
-            var rs = _selectionVm.SelectedRiverSta;
-            if (string.IsNullOrEmpty(rs)) return;
+            if (e.PropertyName != nameof(SelectionViewModel.SelectedStations)) return;
 
-            var item = dgSimple.Items
-                .OfType<WSELTableOxy>()
-                .FirstOrDefault(x => x.RiverSta?.Trim() == rs.Trim());
+            // The change came from this grid: its rows already match.
+            if (_selectionVm.Source == SelectionSource.Table) return;
 
-            if (item == null) return;
+            var stations = _selectionVm.SelectedStations.ToList();
+            string primaryKey = MapStateService.StationKey(_selectionVm.SelectedRiverSta);
+
             dgSimple.Dispatcher.Invoke(() =>
             {
-                dgSimple.SelectedItem = item;
-                dgSimple.ScrollIntoView(item);
+                _suppressRowSelectionEvent = true;
+                try
+                {
+                    // Map click / Ctrl+click / click off: mirror the selection in the rows.
+                    dgSimple.SelectedItems.Clear();
+                    WSELTableOxy? primary = null;
+                    foreach (var sta in stations)
+                    {
+                        string key = MapStateService.StationKey(sta);
+                        var item = dgSimple.Items
+                            .OfType<WSELTableOxy>()
+                            .FirstOrDefault(x => MapStateService.StationKey(x.RiverSta) == key);
+                        if (item == null) continue;
+                        dgSimple.SelectedItems.Add(item);
+                        if (key == primaryKey) primary = item;
+                    }
+                    if (primary != null) dgSimple.ScrollIntoView(primary);
+                }
+                finally { _suppressRowSelectionEvent = false; }
             });
         }
 
@@ -343,11 +383,28 @@ namespace HydroExplorer.View
 
         private void DgSimpleSlctChanged(object sender, SelectionChangedEventArgs e)
         {
-            if (dgSimple.SelectedItem is WSELTableOxy row)
-            {
-                _selectionVm.SelectedRiverSta = row.RiverSta;
-                _selectionVm.SelectedDelta = row.DELTA;
-            }
+            if (_suppressRowSelectionEvent) return;
+
+            var added = e.AddedItems.OfType<WSELTableOxy>().ToList();
+            var removed = e.RemovedItems.OfType<WSELTableOxy>().ToList();
+            if (added.Count == 0 && removed.Count == 0) return;
+
+            var mods = System.Windows.Input.Keyboard.Modifiers;
+            bool extending = mods.HasFlag(System.Windows.Input.ModifierKeys.Control) ||
+                             mods.HasFlag(System.Windows.Input.ModifierKeys.Shift);
+
+            // A plain click replaces the selection; Ctrl/Shift extend it. Work from the
+            // changes rather than the grid's rows so selected sections that are
+            // currently scrolled or panned out of the list are kept.
+            var current = extending ? _selectionVm.SelectedStations.ToList() : [];
+            foreach (var r in removed)
+                current.RemoveAll(s => MapStateService.StationKey(s) == MapStateService.StationKey(r.RiverSta));
+            foreach (var a in added)
+                if (!current.Any(s => MapStateService.StationKey(s) == MapStateService.StationKey(a.RiverSta)))
+                    current.Add(a.RiverSta);
+
+            var primary = added.LastOrDefault();
+            _selectionVm.SetSelection(current, primary?.RiverSta, primary?.DELTA ?? 0, SelectionSource.Table);
         }
 
         private void UpdateColumnHeaders()
@@ -386,12 +443,53 @@ namespace HydroExplorer.View
             //System.Diagnostics.Debug.WriteLine(
             //    $"ApplyReachFilter: _allWselData={_allWselData.Count} selectedReaches=[{string.Join(",", selectedReaches)}] PlotVm.Reaches={PlotVm.Reaches.Count}");
 
-            dgSimple.ItemsSource = selectedReaches.Count == 0
-                ? _allWselData
-                : _allWselData
-                    .Where(r => !string.IsNullOrWhiteSpace(r.Reach) &&
-                                selectedReaches.Contains(r.Reach))
-                    .ToList();
+            var visible = _filterToMap ? _mapState.VisibleStations : null;
+            var known = _mapState.KnownStations;
+
+            // If NONE of the table's stations match any cross section on the map, the
+            // two sources aren't using comparable labels (or the map's XS file is for
+            // a different model) - filtering would just blank the table, so don't.
+            bool comparable = known != null &&
+                _allWselData.Any(r => known.Contains(MapStateService.StationKey(r.RiverSta)));
+
+            bool mapFilterActive = visible != null && comparable;
+
+            // Every reach is listed: the reach check boxes only drive the profile
+            // plot. With the map filter on, the list is whatever is in the map view.
+            IEnumerable<WSELTableOxy> rows = _allWselData;
+
+            if (mapFilterActive)
+                rows = rows.Where(r => visible!.Contains(MapStateService.StationKey(r.RiverSta)));
+
+            var list = rows.ToList();
+
+            // Panning re-runs this often; leave the grid (and its scroll position)
+            // alone when nothing actually changed.
+            if (dgSimple.ItemsSource is List<WSELTableOxy> current &&
+                current.Count == list.Count && current.SequenceEqual(list))
+                return;
+
+            var selectedStations = _selectionVm.SelectedStations.ToList();
+
+            // Swapping ItemsSource drops the selection; that is not the user
+            // deselecting, so keep it from clearing the map highlight.
+            _suppressRowSelectionEvent = true;
+            try { dgSimple.ItemsSource = list; }
+            finally { _suppressRowSelectionEvent = false; }
+
+            // Re-assigning ItemsSource clears the selection; put it back if the
+            // station is still listed.
+            if (selectedStations.Count > 0)
+            {
+                var keys = selectedStations.Select(MapStateService.StationKey).ToHashSet();
+                _suppressRowSelectionEvent = true;
+                try
+                {
+                    foreach (var row in list.Where(x => keys.Contains(MapStateService.StationKey(x.RiverSta))))
+                        dgSimple.SelectedItems.Add(row);
+                }
+                finally { _suppressRowSelectionEvent = false; }
+            }
 
             //System.Diagnostics.Debug.WriteLine($"ApplyReachFilter: dgSimple.ItemsSource count={((System.Collections.IList?)dgSimple.ItemsSource)?.Count ?? 0}");
         }

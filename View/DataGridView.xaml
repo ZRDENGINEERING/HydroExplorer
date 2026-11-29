@@ -84,6 +84,18 @@
             VerticalAlignment="Center"
             Margin="10,0,0,0"/>
 
+        <CheckBox x:Name="chkMapOnly"
+                  Content="Visible on map only"
+                  IsChecked="True"
+                  FontSize="9"
+                  Foreground="{StaticResource ForegroundBrush}"
+                  HorizontalAlignment="Right"
+                  VerticalAlignment="Center"
+                  Margin="0,0,10,0"
+                  ToolTip="List only the cross sections currently in the map view (all reaches)"
+                  Checked="ChkMapOnly_Changed"
+                  Unchecked="ChkMapOnly_Changed"/>
+
         <DataGrid x:Name="dgSimple"
           Grid.Row="1"
           Grid.RowSpan="2"

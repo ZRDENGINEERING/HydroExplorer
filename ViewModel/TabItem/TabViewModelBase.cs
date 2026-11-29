@@ -1,5 +1,6 @@
 ﻿using HydroExplorer.Core;
 using HydroExplorer.Helpers;
+using HydroExplorer.Utils;
 using Microsoft.Win32;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
@@ -80,6 +81,81 @@ namespace HydroExplorer.ViewModel.TabItem
         {
             get => _selectedRasGeometryPath;
             set { _selectedRasGeometryPath = value; OnPropertyChanged(); }
+        }
+
+        // Overlay files drawn on the map, one entry each (add with +, remove with X/Delete).
+        public ObservableCollection<GeometryPathEntry> UserGeometryPaths { get; } = [];
+
+        private ICommand? _removeUserGeometryCommand;
+        public ICommand RemoveUserGeometryCommand =>
+            _removeUserGeometryCommand ??= new RelayCommand(async param => await ExecuteRemoveUserGeometry(param as string));
+
+        private async Task ExecuteRemoveUserGeometry(string? path)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+
+            await Application.Current.Dispatcher.InvokeAsync(() =>
+            {
+                var entry = UserGeometryPaths.FirstOrDefault(e =>
+                    string.Equals(e.ShpPath, path, StringComparison.OrdinalIgnoreCase));
+                if (entry != null) UserGeometryPaths.Remove(entry);
+            });
+
+            if (SettingsRepo != null)
+            {
+                var settings = await SettingsRepo.GetSettingsFresh();
+                if (!string.IsNullOrEmpty(settings.LastProjPath) &&
+                    settings.Projects.TryGetValue(settings.LastProjPath, out var proj))
+                {
+                    var list = proj.GetUserGeometryPaths();
+                    list.RemoveAll(p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase));
+                    proj.SetUserGeometryPaths(list);
+                    await SettingsRepo.SaveSettings(settings);
+                }
+            }
+
+            EventBus.PublishUserGeometryChanged(string.Empty);
+        }
+
+        private async Task AddUserGeometryFilesAsync(string[] files)
+        {
+            if (SettingsRepo is null) return;
+
+            var settings = await SettingsRepo.GetSettingsFresh();
+            if (string.IsNullOrEmpty(settings.LastProjPath) ||
+                !settings.Projects.TryGetValue(settings.LastProjPath, out var proj))
+                return;
+
+            var list = proj.GetUserGeometryPaths();
+            var added = new List<string>();
+            foreach (var f in files)
+            {
+                if (!File.Exists(f) || list.Contains(f, StringComparer.OrdinalIgnoreCase)) continue;
+                list.Add(f);
+                added.Add(f);
+            }
+            if (added.Count == 0) return;
+
+            proj.SetUserGeometryPaths(list);
+            foreach (var f in added)
+                settings.ShpPaths[f] = new ShpPathEntry { LastOpened = DateTime.Now, LayerType = "UserGeometry" };
+            await SettingsRepo.SaveSettings(settings);
+
+            await Application.Current.Dispatcher.InvokeAsync(() =>
+            {
+                foreach (var f in added)
+                    UserGeometryPaths.Add(new GeometryPathEntry
+                    {
+                        ShpPath = f,
+                        Name = Path.GetFileName(f),
+                        Directory = Path.GetDirectoryName(f) ?? string.Empty,
+                        LayerType = "UserGeometry",
+                        LastOpened = DateTime.Now
+                    });
+            });
+
+            // Paths joined with '|' so the map can tell which files were just picked.
+            EventBus.PublishUserGeometryChanged(string.Join("|", added));
         }
 
         // ── Commands ─────────────────────────────────────────────────────────
@@ -276,6 +352,8 @@ namespace HydroExplorer.ViewModel.TabItem
                 initialDir = SelectedBoundaryPath?.Directory ?? string.Empty;
             else if (string.Equals(layerType, "RasGeometry", StringComparison.OrdinalIgnoreCase))
                 initialDir = SelectedRasGeometryPath?.Directory ?? string.Empty;
+            else if (string.Equals(layerType, "UserGeometry", StringComparison.OrdinalIgnoreCase))
+                initialDir = UserGeometryPaths.LastOrDefault()?.Directory ?? string.Empty;
 
             // Nothing selected yet for this layer type — fall back to the active
             // project's own folder (prefer its Spatial subfolder if one already
@@ -297,16 +375,26 @@ namespace HydroExplorer.ViewModel.TabItem
 
             var dialog = new OpenFileDialog
             {
-                Title = $"Select {layerType} file",
+                Title = string.Equals(layerType, "UserGeometry", StringComparison.OrdinalIgnoreCase)
+                    ? "Select user geometry file"
+                    : $"Select {layerType} file",
                 Filter = string.Equals(layerType, "RasGeometry", StringComparison.OrdinalIgnoreCase)
                     ? "HDF Files (*.hdf)|*.hdf|All Files (*.*)|*.*"
-                    : "Shapefiles (*.shp)|*.shp|All Files (*.*)|*.*",
-                Multiselect = false,
+                    : string.Equals(layerType, "UserGeometry", StringComparison.OrdinalIgnoreCase)
+                        ? UserGeometryReader.DialogFilter
+                        : "Shapefiles (*.shp)|*.shp|All Files (*.*)|*.*",
+                Multiselect = string.Equals(layerType, "UserGeometry", StringComparison.OrdinalIgnoreCase),
                 InitialDirectory = Directory.Exists(initialDir) ? initialDir : string.Empty
             };
 
 
             if (dialog.ShowDialog() != true) return;
+
+            if (string.Equals(layerType, "UserGeometry", StringComparison.OrdinalIgnoreCase))
+            {
+                await AddUserGeometryFilesAsync(dialog.FileNames);
+                return;
+            }
 
             string shpPath = dialog.FileName;
 
@@ -504,16 +592,75 @@ namespace HydroExplorer.ViewModel.TabItem
                     SelectedBoundaryPath = null;
                 }
             });
+
+            _ = RestoreUserGeometrySelectionAsync();
+        }
+
+        /// <summary>
+        /// The user geometry overlay is saved per project; show the active project's
+        /// file (if any) in the Active Paths list whenever the project changes.
+        /// </summary>
+        private async Task RestoreUserGeometrySelectionAsync()
+        {
+            if (SettingsRepo is null) return;
+
+            try
+            {
+                var settings = await SettingsRepo.GetSettings();
+                var paths = new List<string>();
+                if (!string.IsNullOrEmpty(settings.LastProjPath) &&
+                    settings.Projects.TryGetValue(settings.LastProjPath, out var proj))
+                    paths = proj.GetUserGeometryPaths();
+
+                await Application.Current.Dispatcher.InvokeAsync(() =>
+                {
+                    UserGeometryPaths.Clear();
+                    foreach (var path in paths.Where(File.Exists))
+                        UserGeometryPaths.Add(new GeometryPathEntry
+                        {
+                            ShpPath = path,
+                            Name = Path.GetFileName(path),
+                            Directory = Path.GetDirectoryName(path) ?? string.Empty,
+                            LayerType = "UserGeometry"
+                        });
+                });
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"RestoreUserGeometrySelectionAsync error: {ex.Message}");
+            }
         }
 
 
         // ── Load ─────────────────────────────────────────────────────────────
+        private int _recentLoadVersion;
+
         protected async Task LoadRecentProjectsAsync(string? activePathOverride = null)
         {
             var settings = await SettingsRepo!.GetSettingsFresh();
             string activePath = activePathOverride ?? settings.LastProjPath;
+            int version = Interlocked.Increment(ref _recentLoadVersion);
 
-            var rasKeys = settings.Projects
+            // The File.Exists checks below can be slow (network drives, many projects), so
+            // they run off the UI thread on a snapshot - they used to block the map reset.
+            var snapshot = settings.Projects.ToList();
+            var allEntries = await Task.Run(() => BuildRecentEntries(snapshot, activePath));
+
+            // A newer call is already on its way; let it publish the list.
+            if (version != Volatile.Read(ref _recentLoadVersion)) return;
+
+            await System.Windows.Application.Current.Dispatcher.InvokeAsync(() =>
+            {
+                RecentProjects.Clear();
+                foreach (var entry in allEntries)
+                    RecentProjects.Add(entry);
+            });
+        }
+
+        private static List<RecentProjectEntry> BuildRecentEntries(
+            List<KeyValuePair<string, ProjectSettings>> projects, string activePath)
+        {
+            var rasKeys = projects
                 .Where(kv => (kv.Key.EndsWith(".rasmap", StringComparison.OrdinalIgnoreCase)
                            || kv.Key.EndsWith(".prj", StringComparison.OrdinalIgnoreCase))
                           && File.Exists(kv.Key))
@@ -527,7 +674,7 @@ namespace HydroExplorer.ViewModel.TabItem
             // HMS-only entries: anything else with a live HmsPath, whose ProjRoot
             // isn't already covered by a RAS entry (avoids showing a duplicate row
             // for an HMS run that's actually just part of an existing RAS project).
-            var hmsOnlyKeys = settings.Projects
+            var hmsOnlyKeys = projects
                 .Where(kv => !rasKeys.Any(r => r.Key.Equals(kv.Key, StringComparison.OrdinalIgnoreCase))
                           && !string.IsNullOrEmpty(kv.Value.HmsPath)
                           && File.Exists(kv.Value.HmsPath)
@@ -550,12 +697,7 @@ namespace HydroExplorer.ViewModel.TabItem
                 })
                 .ToList();
 
-            await System.Windows.Application.Current.Dispatcher.InvokeAsync(() =>
-            {
-                RecentProjects.Clear();
-                foreach (var entry in allEntries)
-                    RecentProjects.Add(entry);
-            });
+            return allEntries;
         }
     }
 }

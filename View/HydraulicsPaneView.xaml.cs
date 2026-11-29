@@ -135,13 +135,31 @@ namespace HydroExplorer.View
         }
 
 
+        private string? _lastLoadedProjKey;
+        private DateTime _lastLoadedAt = DateTime.MinValue;
+
         private async Task LoadForProject(string path)
         {
+            // ProjPathSelected and ProjPathChanged both fire for one project pick and
+            // would otherwise run this whole HDF-reading load twice back to back.
+            string loadKey = PathHelpers.NormalizeProjKey(path);
+            if (string.Equals(loadKey, _lastLoadedProjKey, StringComparison.OrdinalIgnoreCase) &&
+                DateTime.UtcNow - _lastLoadedAt < TimeSpan.FromSeconds(2))
+            {
+                HydroExplorer.Utils.SwitchTimer.Mark("Hydraulics LoadForProject: duplicate call skipped");
+                return;
+            }
+            _lastLoadedProjKey = loadKey;
+            _lastLoadedAt = DateTime.UtcNow;
+
             _isLoading = true;
+            HydroExplorer.Utils.SwitchTimer.Mark("Hydraulics LoadForProject: begin");
 
             _projPath = PathHelpers.NormalizeProjKey(path);
+            HydroExplorer.Utils.SwitchTimer.Mark("Hydraulics LoadForProject: NormalizeProjKey done");
             _projDir = Directory.Exists(path) ? path : Path.GetDirectoryName(path) ?? string.Empty;
             PopulateHdfComboBox(_projDir);
+            HydroExplorer.Utils.SwitchTimer.Mark("Hydraulics LoadForProject: PopulateHdfComboBox done");
 
             var settings = await _settingsRepo.GetSettingsFresh();
             string projKey = PathHelpers.NormalizeProjKey(path);
@@ -173,6 +191,7 @@ namespace HydroExplorer.View
                 }
 
                 cboxPlanNameA.SelectedItem = planNameA;
+                HydroExplorer.Utils.SwitchTimer.Mark("Hydraulics LoadForProject: plan A selected");
 
                 var allFiles = (cboxPlanNameA.Tag as List<string>) ?? [];
                 UpdateHdfPathB(allFiles, hdfPathAToExclude, planNameB);
@@ -187,10 +206,12 @@ namespace HydroExplorer.View
                 txtBoxHdfPathB.Text = Path.GetFileName(planBPath) ?? string.Empty;
 
                 UpdateModelDimensions(planAPath);
+                HydroExplorer.Utils.SwitchTimer.Mark("Hydraulics LoadForProject: UpdateModelDimensions done");
 
                 if (!string.IsNullOrEmpty(planAPath) && File.Exists(planAPath))
                 {
-                    var profiles = HecRasHdfReader.GetProfileNames(planAPath);
+                    var profiles = await Task.Run(() => HecRasHdfReader.GetProfileNames(planAPath));
+                    HydroExplorer.Utils.SwitchTimer.Mark("Hydraulics LoadForProject: GetProfileNames done");
                     cboxProfiles.ItemsSource = profiles;
                     SelectDefaultProfile(profiles, savedProName);
                 }
@@ -216,8 +237,10 @@ namespace HydroExplorer.View
 
             if (cboxProfiles.SelectedItem is string selectedProfile)
                 EventBus.PublishProfileChanged(selectedProfile);
+            HydroExplorer.Utils.SwitchTimer.Mark("Hydraulics LoadForProject: events published");
 
             await SaveSettings();
+            HydroExplorer.Utils.SwitchTimer.Mark("Hydraulics LoadForProject: done");
         }
 
 
