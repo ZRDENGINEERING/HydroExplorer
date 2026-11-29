@@ -15,7 +15,6 @@ namespace HydroExplorer
             InitializeComponent();
 
             LeftTabControl.SelectedIndex = 0;
-            bool _firstTopTabEvent = true;
 
 
             EventBus.TopTabChanged += topTabHeader =>

@@ -15,7 +15,7 @@ public class DssRecord : INotifyPropertyChanged
     public int Count { get; set; }   // number of values in the time series
     public double[] Values { get; set; }   // lazy-loaded on demand
 
-    public event PropertyChangedEventHandler PropertyChanged;
-    protected void OnPropertyChanged([CallerMemberName] string n = null)
+    public event PropertyChangedEventHandler? PropertyChanged;
+    protected void OnPropertyChanged([CallerMemberName] string? n = null)
         => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(n));
 }

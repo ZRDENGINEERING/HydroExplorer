@@ -35,7 +35,7 @@ namespace HydroExplorer.View
         private static void OnDssFilePathChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
         {
             if (d is DataGridViewHMS ctrl && e.NewValue is string path)
-                ctrl.LoadAsync(path);
+                _ = ctrl.LoadAsync(path);
         }
 
         public DataGridViewHMS() => InitializeComponent();

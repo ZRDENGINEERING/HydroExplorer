@@ -495,9 +495,8 @@ namespace HydroExplorer.View
         }
     }
 
-    public class HecRasProfileResult : INotifyPropertyChanged
+    public class HecRasProfileResult
     {
-        public event PropertyChangedEventHandler? PropertyChanged;
         public string River { get; set; }
         public string Reach { get; set; }
         public string RiverSta { get; set; }
@@ -515,17 +514,15 @@ namespace HydroExplorer.View
         public double FrChnl { get; set; }
     }
 
-    public class HecRasProfileWselResult : INotifyPropertyChanged
+    public class HecRasProfileWselResult
     {
-        public event PropertyChangedEventHandler? PropertyChanged;
         public string RiverSta { get; set; }
         public double WSElev { get; set; }
         public double DELTA { get; set; }
     }
 
-    public class WSELTable : INotifyPropertyChanged
+    public class WSELTable
     {
-        public event PropertyChangedEventHandler? PropertyChanged;
         public string River { get; set; }
         public string Reach { get; set; }
         public string RiverSta { get; set; }
@@ -537,9 +534,8 @@ namespace HydroExplorer.View
         public double DELTA { get; set; }
     }
 
-    public class WSELTableOxy : INotifyPropertyChanged
+    public class WSELTableOxy
     {
-        public event PropertyChangedEventHandler? PropertyChanged;
         public string River { get; set; }
         public string Reach { get; set; }
         public string RiverSta { get; set; }

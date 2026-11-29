@@ -150,7 +150,7 @@ namespace HydroExplorer.Utils
 
                 return (lon, lat);
             }
-            catch (Exception ex)
+            catch (Exception)
             {
                 //System.Diagnostics.Debug.WriteLine($"USGSReader: failed to read RIVER.shp centroid — {ex.Message}");
                 return null;
@@ -192,7 +192,7 @@ namespace HydroExplorer.Utils
                 return sites.OrderBy(s => s.DistanceMiles)
                              .FirstOrDefault(s => s.DistanceMiles <= SearchRadiusMiles);
             }
-            catch (Exception ex)
+            catch (Exception)
             {
                 //System.Diagnostics.Debug.WriteLine($"USGSReader: site query exception — {ex.Message}");
                 return null;

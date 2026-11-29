@@ -60,7 +60,6 @@ namespace HydroExplorer.View
 
         private CancellationTokenSource? _resetMapCts;
         private string? _lastPublishedProjPath;
-        private bool UseWaitCursor;
 
         public MapOverView()
         {
