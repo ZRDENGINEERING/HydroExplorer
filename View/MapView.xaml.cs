@@ -140,6 +140,8 @@ namespace HydroExplorer.View
             Path.GetTempPath(), "HydroExplorer", "TileCache");
 
         private readonly SelectionViewModel _selectionVm;
+        private readonly Lines2DViewModel _lines2D;
+        private string? _lines2DSrcWkt;
         private readonly WritableLayer _highlightLayer;
         private CancellationTokenSource? _resetMapCts;
         private bool _initialLoadDone;
@@ -215,6 +217,15 @@ namespace HydroExplorer.View
             _selectionVm = App.ServiceProvider.GetRequiredService<SelectionViewModel>();
             _selectionVm.PropertyChanged += OnSelectionChanged;
 
+            // 2D RAS tab: checked profile/reference lines are drawn on the map.
+            _lines2D = App.ServiceProvider.GetRequiredService<Lines2DViewModel>();
+            _lines2D.SelectionChanged += () => Dispatcher.InvokeAsync(RefreshLines2DLayer);
+            _lines2D.LinesLoaded += () =>
+            {
+                _lines2DSrcWkt = null; // lines changed; wait for the new plan's projection
+                Dispatcher.InvokeAsync(RefreshLines2DLayer);
+            };
+
             _mapControl.Map = _map;
             _map.Widgets.Clear();
             Content = _mapControl;
@@ -244,7 +255,7 @@ namespace HydroExplorer.View
                 if ((bool)e.NewValue) _viewportTimer.Start(); else _viewportTimer.Stop();
             };
 
-            // This view is created once and re-hosted each time the RAS Tables tab is
+            // This view is created once and re-hosted each time the 1D RAS tab is
             // shown (see TabMainView), so Loaded fires on every return. Only do the
             // initial build the first time.
             Loaded += async (s, e) =>
@@ -276,7 +287,6 @@ namespace HydroExplorer.View
                 if (sameProject && !EventBus.ForceMapRebuild && _viewProjKey != null &&
                     _map.Layers.FindLayer("XS").Any())
                 {
-                    HydroExplorer.Utils.SwitchTimer.Mark("MapView: same project re-selected, map kept");
                     _ = RefreshXsLayerAsync();
                     return;
                 }
@@ -355,15 +365,11 @@ namespace HydroExplorer.View
         }
 
 
-
         private void OnPathsReady(ProjectPaths paths)
         {
-            //System.Diagnostics.Debug.WriteLine($"MapView.OnPathsReady FIRED");
 
-            HydroExplorer.Utils.SwitchTimer.Mark("MapView.OnPathsReady fired");
             if (paths.ProjPath == _currentProjPath)
             {
-                //System.Diagnostics.Debug.WriteLine("MapView.OnPathsReady: same project, skipping reset.");
                 return;
             }
 
@@ -372,18 +378,15 @@ namespace HydroExplorer.View
 
             Application.Current.Dispatcher.InvokeAsync(async () =>
             {
-                //System.Diagnostics.Debug.WriteLine($"MapView.OnPathsReady dispatcher entered");
                 try
                 {
                     if (!IsLoaded)
                     {
-                        //System.Diagnostics.Debug.WriteLine("MapView.OnPathsReady: waiting for Loaded...");
                         var tcs = new TaskCompletionSource<bool>();
                         void OnLoaded(object s, RoutedEventArgs e) { tcs.TrySetResult(true); }
                         Loaded += OnLoaded;
                         await tcs.Task;
                         Loaded -= OnLoaded;
-                        //System.Diagnostics.Debug.WriteLine("MapView.OnPathsReady: Loaded complete.");
                     }
 
                     _pathXS = paths.PathXS;
@@ -427,7 +430,6 @@ namespace HydroExplorer.View
 
             // Remember where the project being left was looking, then stop
             // saving until the next project's view is in place.
-            HydroExplorer.Utils.SwitchTimer.Mark("MapView.ResetMapView: begin");
             SaveCurrentView(flushNow: true);
             _viewProjKey = null;
             _loadingProjKey = ResolveProjKey(projPath);
@@ -450,11 +452,9 @@ namespace HydroExplorer.View
 
             try
             {
-                HydroExplorer.Utils.SwitchTimer.Mark("MapView.ResetMapView: tile layers added");
                 await AddLayerShpTXCnty();
                 await AddLayerShpBndy();
                 await AddLayerShpProjects();
-                HydroExplorer.Utils.SwitchTimer.Mark("MapView.ResetMapView: county/boundary/projects layers done");
 
                 var plotVm = App.ServiceProvider.GetRequiredService<PlotViewModel>();
 
@@ -468,9 +468,7 @@ namespace HydroExplorer.View
                 else
                     System.Diagnostics.Debug.WriteLine("ResetMapView: WselData null — skipping XS layer.");
 
-                HydroExplorer.Utils.SwitchTimer.Mark("MapView.ResetMapView: XS layer done");
                 await AddLayerShpRiver();
-                HydroExplorer.Utils.SwitchTimer.Mark("MapView.ResetMapView: river layer done");
 
                 await LoadUserGeometrySettingsAsync();
                 await AddLayerUserGeometryAsync(notifyUser: false);
@@ -488,12 +486,10 @@ namespace HydroExplorer.View
                         $"UpdateLayer2DResults (ResetMapView) failed — leaving map otherwise intact:\n{ex2d}");
                 }
 
-                HydroExplorer.Utils.SwitchTimer.Mark("MapView.ResetMapView: 2D results done");
                 AddLayerGage();
                 _map.Layers.Add(_highlightLayer);
 
                 await InitView();
-                HydroExplorer.Utils.SwitchTimer.Mark("MapView.ResetMapView: InitView done");
             }
             catch (OperationCanceledException) { return; }
             catch (Exception ex)
@@ -508,7 +504,6 @@ namespace HydroExplorer.View
             // Tiles stream in on their own; the map-level fade below hides the pop-in,
             // so don't hold the reveal for them (each wait could burn up to 800 ms).
             await FadeInTileLayerAsync(token);
-            HydroExplorer.Utils.SwitchTimer.Mark("MapView.ResetMapView: tile fade done");
 
             await Dispatcher.InvokeAsync(() =>
             {
@@ -652,7 +647,6 @@ namespace HydroExplorer.View
                 await Task.Delay(30);
             }
         }
-
 
 
         private Task WaitForStableSizeAsync()
@@ -1108,6 +1102,8 @@ namespace HydroExplorer.View
                 _map.Layers.Remove(existing);
                 (existing as IDisposable)?.Dispose();
             }
+            _lines2DSrcWkt = null;
+            RefreshLines2DLayer(); // clears the line overlay until the new plan's projection is known
 
             if (string.IsNullOrEmpty(planHdfPath) || !File.Exists(planHdfPath))
             {
@@ -1124,14 +1120,22 @@ namespace HydroExplorer.View
                 return;
             }
 
-            var (has1D, has2D) = HecRasHdfReader.GetModelDimensions(geomHdf);
+            bool has1D, has2D;
+            if (ModelDimensionsStore.TryGetKnown(planHdfPath, out var knownDims))
+            {
+                // Already worked out (and stored in the project JSON) - don't open the HDF again.
+                has1D = knownDims is ModelDimensions.OneDOnly or ModelDimensions.Mixed;
+                has2D = knownDims is ModelDimensions.TwoDOnly or ModelDimensions.Mixed;
+            }
+            else
+                (has1D, has2D) = HecRasHdfReader.GetModelDimensions(geomHdf);
             System.Diagnostics.Debug.WriteLine(
                 $"UpdateLayer2DResults: geom='{Path.GetFileName(geomHdf)}' has1D={has1D} has2D={has2D}");
             if (!has2D) return;
 
             // HecRas2DHdfReader.Read() calls into PureHDF, which does not appear
             // to be safe to run concurrently with the rest of the app's own HDF
-            // reads (RAS Tables loading, shapefile export, etc. on the UI thread)
+            // reads (1D RAS table loading, shapefile export, etc. on the UI thread)
             // — running it via Task.Run intermittently returned 0 cells for a
             // file that read fine synchronously. Keep this call on the calling
             // thread; only the pure-math reprojection/styling below (no shared
@@ -1140,6 +1144,9 @@ namespace HydroExplorer.View
             System.Diagnostics.Debug.WriteLine(
                 $"UpdateLayer2DResults: HecRas2DHdfReader.Read returned {results.Cells.Count} cells.");
             if (results.Cells.Count == 0) return;
+
+            // Share the cells with the 2D plots (ignored if the lines are for another plan).
+            _lines2D.SetCells(results.Cells, planHdfPath);
 
             // No need to render every cell for a first-pass visual read — sample
             // every Nth one. Cuts CRS resolution, reprojection, and rendering
@@ -1179,7 +1186,8 @@ namespace HydroExplorer.View
             var layer2D = new MemoryLayer
             {
                 Name = "2D_RESULTS",
-                Features = features
+                Features = features,
+                Style = null // the layer's default symbol drew a large white dot per cell
             };
 
             // 100k+ individually-styled points redrawn every frame is what was
@@ -1189,6 +1197,72 @@ namespace HydroExplorer.View
             _map.Layers.Add(new RasterizingTileLayer(layer2D));
             System.Diagnostics.Debug.WriteLine(
                 $"UpdateLayer2DResults: added 2D_RESULTS layer with {features.Count} points (colored by {(hasResults ? "Max WSE" : "Min Terrain")}).");
+
+            // Lines are in the same projection as the cells; draw them only when they
+            // belong to this plan (a project switch can run this before the lines load).
+            if (string.Equals(_lines2D.PlanHdfPath, planHdfPath, StringComparison.OrdinalIgnoreCase))
+            {
+                _lines2DSrcWkt = srcWkt;
+                RefreshLines2DLayer();
+            }
+        }
+
+        /// <summary>
+        /// Redraws the "Lines2D" overlay: every checked profile line (orange) and
+        /// reference line (cyan) from the 2D RAS tab. Removes it when nothing is checked
+        /// or the projection isn't known yet.
+        /// </summary>
+        private void RefreshLines2DLayer()
+        {
+            try
+            {
+                var old = _map.Layers.FindLayer("Lines2D").FirstOrDefault();
+                if (old != null) _map.Layers.Remove(old);
+
+                var lines = _lines2D.CheckedLines.ToList();
+                if (string.IsNullOrEmpty(_lines2DSrcWkt) || lines.Count == 0)
+                {
+                    _mapControl.Refresh();
+                    return;
+                }
+
+                string tgtWkt = GISUtil.FetchWkt(4326);
+                var transform = GISUtil.CreateTransformation(_lines2DSrcWkt, tgtWkt);
+                var factory = NetTopologySuite.Geometries.GeometryFactory.Default;
+
+                var features = new List<IFeature>();
+                foreach (var line in lines)
+                {
+                    int n = line.Points.Length / 2;
+                    if (n < 2) continue;
+
+                    var coords = new NetTopologySuite.Geometries.Coordinate[n];
+                    for (int i = 0; i < n; i++)
+                    {
+                        var ll = GISUtil.Reproject(
+                            new NetTopologySuite.Geometries.Coordinate(line.Points[i * 2], line.Points[i * 2 + 1]), transform);
+                        var (mx, my) = SphericalMercator.FromLonLat(ll.X, ll.Y);
+                        coords[i] = new NetTopologySuite.Geometries.Coordinate(mx, my);
+                    }
+
+                    var color = line.Kind == Line2DKind.Profile
+                        ? new Color(255, 165, 0, 255)
+                        : new Color(0, 200, 255, 255);
+
+                    var feature = new GeometryFeature { Geometry = factory.CreateLineString(coords) };
+                    feature.Styles.Add(new VectorStyle { Line = new Pen(color, 3) });
+                    features.Add(feature);
+                }
+
+                var layer = new WritableLayer { Name = "Lines2D", Style = null };
+                layer.AddRange(features);
+                _map.Layers.Add(layer);
+                _mapControl.Refresh();
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"MapView.RefreshLines2DLayer error: {ex.Message}");
+            }
         }
 
         /// <summary>
@@ -1430,20 +1504,6 @@ namespace HydroExplorer.View
                     _mapControl.Refresh();
                 });
             }
-        }
-
-
-        private void OnMapOverViewReady()
-        {
-            Dispatcher.InvokeAsync(async () =>
-            {
-                var cts = _resetMapCts;
-                if (cts == null || cts.IsCancellationRequested) return;
-
-                try { await ExportAndReloadCLAsync(cts.Token); }
-                catch (OperationCanceledException) { }
-                catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"Deferred CL export error: {ex.Message}"); }
-            });
         }
 
 
@@ -1746,12 +1806,6 @@ namespace HydroExplorer.View
         }
 
 
-
-
-
-
-
-
         private Task AddLayerShpProjects()
         {
             string shapefilePathTXProjs = Path.Combine(AppContext.BaseDirectory, "SHP", "TX_PROJS.shp");
@@ -1790,7 +1844,6 @@ namespace HydroExplorer.View
             _map.Layers.Add(new RasterizingTileLayer(shapefileLayer));
             return Task.CompletedTask;
         }
-
 
 
         private static List<string> GetAllLayerNames(Client.WmsServerLayer layer)
@@ -1859,15 +1912,6 @@ namespace HydroExplorer.View
         private static void UtilInfoTextBox(string infoText) =>
             System.Diagnostics.Debug.WriteLine($"infoText: {infoText} \n");
 
-        private static void InitInfoWidgets(Map map)
-        {
-            map.Widgets.Add(new MapInfoWidget(map, map.Layers.FindLayer("XS")));
-            map.Widgets.Add(new MouseCoordinatesWidget());
-        }
-
-
-
-
         private static MemoryLayer CreateDarkBackdropLayer()
         {
             var box = new NetTopologySuite.Geometries.Envelope(
@@ -1886,51 +1930,10 @@ namespace HydroExplorer.View
             };
         }
 
-        private async Task WaitForTilesAsync(CancellationToken token, int timeoutMs = 5000)
-        {
-            var tcs = new TaskCompletionSource<bool>();
-
-            void OnMapDataChanged(object? sender, EventArgs e)
-            {
-                var tileLayer = _map.Layers.OfType<TileLayer>().FirstOrDefault();
-                if (tileLayer?.Extent != null)
-                    tcs.TrySetResult(true);
-            }
-
-            _map.DataChanged += OnMapDataChanged;
-
-            try
-            {
-                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-                timeoutCts.CancelAfter(TimeSpan.FromMilliseconds(timeoutMs));
-                await tcs.Task.WaitAsync(timeoutCts.Token);
-            }
-            catch (OperationCanceledException) { }
-            finally
-            {
-                _map.DataChanged -= OnMapDataChanged;
-            }
-        }
-
         private async Task FadeInTileLayerAsync(CancellationToken token)
         {
             var tileLayer = _map.Layers.OfType<TileLayer>().FirstOrDefault();
             if (tileLayer == null) return;
-
-            //const int steps = 20;
-            //const int intervalMs = 32;
-
-            //for (int i = 1; i <= steps; i++)
-            //{
-            //    if (token.IsCancellationRequested) break;
-            //    double opacity = (double)i / steps;
-            //    await Dispatcher.InvokeAsync(() =>
-            //    {
-            //        tileLayer.Opacity = opacity * 0.55;
-            //        _mapControl.Refresh();
-            //    });
-            //    await Task.Delay(intervalMs, token);
-            //}
 
             await Dispatcher.InvokeAsync(() =>
             {

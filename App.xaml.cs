@@ -83,9 +83,11 @@ namespace HydroExplorer
             services.AddSingleton<MainWindowViewModel>();
             services.AddSingleton<MapStateService>();
             services.AddSingleton<PlotViewModel>();
+            services.AddSingleton<Lines2DViewModel>();
             services.AddSingleton<SelectionViewModel>();
 
             ServiceProvider = services.BuildServiceProvider();
+            HydroExplorer.Utils.ModelDimensionsStore.Repo = ServiceProvider.GetService<IUserSettingsRepo>();
 
             var mainWindow = new MainWindow
             {

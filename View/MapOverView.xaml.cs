@@ -1,6 +1,7 @@
 ﻿using BruTile.Predefined;
 using HydroExplorer.Helpers;
 using HydroExplorer.Utils;
+using HydroExplorer.ViewModel.TabItem;
 using Mapsui;
 using Mapsui.Extensions;
 using Mapsui.Layers;
@@ -17,14 +18,15 @@ using Microsoft.Extensions.DependencyInjection;
 using NetTopologySuite.Geometries;
 using ProjNet.IO.CoordinateSystems;
 using System.IO;
+using System.Net.Http;
 using System.Security.Policy;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media.Animation;
 using ProjNet.CoordinateSystems.Transformations;
 using GeoAPI.CoordinateSystems;
-
 
 
 namespace HydroExplorer.View
@@ -66,7 +68,6 @@ namespace HydroExplorer.View
             InitializeComponent();
 
 
-
             _mapState = App.ServiceProvider.GetRequiredService<MapStateService>();
 
             _mapControl = new Mapsui.UI.Wpf.MapControl
@@ -97,7 +98,6 @@ namespace HydroExplorer.View
 
             EventBus.ProjPathChanged += async path =>
             {
-                HydroExplorer.Utils.SwitchTimer.Mark("MapOverView ProjPathChanged: handler entered");
                 await Dispatcher.InvokeAsync(async () =>
                 {
                     try { await ResetMapOverview(path); }
@@ -105,6 +105,10 @@ namespace HydroExplorer.View
                     catch (Exception ex) { System.Diagnostics.Debug.WriteLine($"ResetMap error: {ex.Message}"); }
                 });
             };
+
+            // The HUC outline is a Calibration-tab layer: show it there (zoomed out to fit
+            // it), hide it and return to the project extent on the other tabs.
+            EventBus.TopTabChanged += tab => Dispatcher.InvokeAsync(async () => await ApplyHucVisibilityAsync(tab));
 
             EventBus.GageDataReady += gage =>
             {
@@ -118,7 +122,6 @@ namespace HydroExplorer.View
         }
 
 
-
         private static BruTile.ITileSource? _tileSource;
 
         public async Task ResetMapOverview(string projPath = "")
@@ -128,12 +131,10 @@ namespace HydroExplorer.View
             _resetMapCts = new CancellationTokenSource();
             var token = _resetMapCts.Token;
 
-            HydroExplorer.Utils.SwitchTimer.Mark("MapOverView.ResetMapOverview: begin");
             await Dispatcher.InvokeAsync(() => _mapControl.Opacity = 0);
             token.ThrowIfCancellationRequested();
 
             await BuildPaths(projPath);
-            HydroExplorer.Utils.SwitchTimer.Mark("MapOverView: BuildPaths done");
 
             try
             {
@@ -141,8 +142,7 @@ namespace HydroExplorer.View
                 string projKey = PathHelpers.NormalizeProjKey(_currentProjPath ?? string.Empty);
 
                 await GeometryExportCoordinator.ExportShpBndyAsync(
-                    settingsRepo, projKey, _pathSubBasins, _pathBNDY, _pathXS);
-                HydroExplorer.Utils.SwitchTimer.Mark("MapOverView: ExportShpBndyAsync done");
+                    settingsRepo, projKey, _pathSubBasins, _pathBNDY, _pathXS, _pathHdfA, _pathHdfB);
 
                 EventBus.PublishGeometryPathsResolved(
                     pathSubBasins: _pathSubBasins ?? string.Empty,
@@ -163,7 +163,6 @@ namespace HydroExplorer.View
 
             if (sameProject)
             {
-                //System.Diagnostics.Debug.WriteLine("ResetMap: same project, skipping visual refresh.");
                 await FetchAndAddGageLayer();
                 return;
             }
@@ -248,7 +247,7 @@ namespace HydroExplorer.View
         public static double[] ReprojectHelper(string _path)
         {
             var shapeFileProvider = new ShapeFile(_path, true);
-            string tmpcrs = shapeFileProvider.CRS;
+            string? tmpcrs = shapeFileProvider.CRS;
 
             string srcWkt = File.ReadAllText(Path.ChangeExtension(_path, ".prj"));
 
@@ -272,13 +271,11 @@ namespace HydroExplorer.View
         {
             if (Path.Exists(_pathBNDY))
             {
-                System.Diagnostics.Debug.WriteLine($"InitView: _pathBNDY '{_pathBNDY}'.");
 
                 var shapeFileProvider = new ShapeFile(_pathBNDY, true);
 
                 double[] zoomToCoords = ReprojectHelper(_pathBNDY);
 
-                System.Diagnostics.Debug.WriteLine($"InitView: zoomToCoords '{zoomToCoords[0]} , {zoomToCoords[1]}'.");
 
                 await Application.Current.Dispatcher.InvokeAsync(() => { },
                     System.Windows.Threading.DispatcherPriority.Loaded);
@@ -293,13 +290,11 @@ namespace HydroExplorer.View
 
             else if (Path.Exists(_pathRiver))
             {
-                System.Diagnostics.Debug.WriteLine($"InitView: _pathRiver '{_pathRiver}'.");
 
                 var shapeFileProvider = new ShapeFile(_pathRiver, true);
 
                 double[] zoomToCoords = ReprojectHelper(_pathRiver);
 
-                System.Diagnostics.Debug.WriteLine($"InitView: zoomToCoords '{zoomToCoords[0]} , {zoomToCoords[1]}'.");
 
                 await Application.Current.Dispatcher.InvokeAsync(() => { },
                     System.Windows.Threading.DispatcherPriority.Loaded);
@@ -316,29 +311,6 @@ namespace HydroExplorer.View
 
             var (defaultX, defaultY) = SphericalMercator.FromLonLat(-99.0, 31.0);
             _map.Navigator.CenterOnAndZoomTo(new MPoint(defaultX, defaultY), 4000);
-        }
-
-
-
-        private static ILayer CreateDimOverlayLayer(byte opacity = 180)
-        {
-            var box = new NetTopologySuite.Geometries.Envelope(
-                -20037508.34, 20037508.34,
-                -20037508.34, 20037508.34);
-
-            var poly = new NetTopologySuite.Geometries.GeometryFactory()
-                .ToGeometry(box);
-
-            var layer = new MemoryLayer("DimOverlay")
-            {
-                Features = new[] { new GeometryFeature { Geometry = poly } },
-                Style = new VectorStyle
-                {
-                    Fill = new Brush(new Color(30, 30, 30, opacity)),
-                    Outline = null
-                }
-            };
-            return layer;
         }
 
 
@@ -380,55 +352,6 @@ namespace HydroExplorer.View
         }
 
 
-        private void InitInfoWidgets()
-        {
-            _map.Widgets.Add(new MapInfoWidget(_map, _map.Layers.FindLayer("XS")));
-            _map.Widgets.Add(new MouseCoordinatesWidget());
-        }
-
-
-        private Task AddLayerShpTXSpz()
-        {
-            string shapefilePath = Path.Combine(AppContext.BaseDirectory, "SHP", "TX_SPZ.shp");
-
-            if (!Path.Exists(shapefilePath)) return Task.CompletedTask;
-
-            var shapefileSource = new ShapeFile(shapefilePath, true);
-
-            var shapefileLayer = new Layer("TX_SPZ")
-            {
-                Name = "TX_SPZ",
-                DataSource = shapefileSource,
-                Tag = new OverViewLayerData { IsMapInfoLayer = true },
-                Style = new StyleCollection
-                {
-                    Styles =
-                    {
-                        new VectorStyle
-                        {
-                            Outline = new Pen(_colorSPZLine, 20),
-                            Fill = new Brush(_colorSPZFill)
-                        },
-                        new LabelStyle
-                        {
-                            Enabled = true,
-                            LabelColumn = "ZONE",
-                            BackColor = new Brush(Color.Transparent),
-                            ForeColor = new Color(_colorTxtLBL),
-                            Font = new Font { FontFamily = "Eras", Size = 18, Bold = false },
-                            HorizontalAlignment = LabelStyle.HorizontalAlignmentEnum.Center,
-                            VerticalAlignment = LabelStyle.VerticalAlignmentEnum.Center,
-                            MaxVisible = 1000,
-                        }
-                }
-                }
-            };
-            _map.Layers.Add(new RasterizingTileLayer(shapefileLayer));
-
-            return Task.CompletedTask;
-        }
-
-
         private Task AddLayerShpTXProjects()
         {
             string shapefilePathTXProjs = Path.Combine(AppContext.BaseDirectory, "SHP", "TX_PROJS.shp");
@@ -466,24 +389,6 @@ namespace HydroExplorer.View
             };
             _map.Layers.Add(new RasterizingTileLayer(shapefileLayer));
             return Task.CompletedTask;
-        }
-
-
-        public static ILayer CreateProjectedShapefileLayer(string shapefilePath)
-        {
-            var provider = new ShapeFile(shapefilePath, true) { CRS = "EPSG:4326" };
-            var projectingProvider = new ProjectingProvider(provider) { CRS = "EPSG:3857" };
-
-            var vectorLayer = new Layer("ShapefileLayer")
-            {
-                DataSource = projectingProvider,
-                Style = new VectorStyle
-                {
-                    Fill = new Brush(Color.FromArgb(100, 255, 80, 0)),
-                    Outline = new Pen(Color.Red, 1f)
-                }
-            };
-            return new RasterizingTileLayer(vectorLayer);
         }
 
 
@@ -535,8 +440,6 @@ namespace HydroExplorer.View
             if (!Path.Exists(_pathBNDY)) return Task.CompletedTask;
 
 
-
-
             var shapeFileProvider = new ShapeFile(_pathBNDY) { CRS = "EPSG:4326" };
             var dataSource = new ProjectingProvider(shapeFileProvider) { CRS = "EPSG:3857" };
 
@@ -567,9 +470,6 @@ namespace HydroExplorer.View
         }
 
 
-
-
-
         private static List<string> GetAllLayerNames(Client.WmsServerLayer layer)
         {
             var layerNames = new List<string>();
@@ -584,9 +484,6 @@ namespace HydroExplorer.View
             }
             return layerNames;
         }
-
-
-
 
 
         private async Task BuildPaths(string projPathOverride = "")
@@ -653,8 +550,6 @@ namespace HydroExplorer.View
                 }
 
 
-
-
                 // Working values for this session — always the conventional
                 // path, regardless of whether the file exists yet. Exporters
                 // need a real target to write to; only the persisted
@@ -704,9 +599,7 @@ namespace HydroExplorer.View
                 if (!string.IsNullOrEmpty(_pathHMS))
                     EventBus.PublishHmsPathChanged(_pathHMS);
 
-                HydroExplorer.Utils.SwitchTimer.Mark("MapOverView.BuildPaths: HDF/HMS paths resolved");
                 _pathSubBasins = FindShapefileByName("basin") ?? string.Empty;
-                HydroExplorer.Utils.SwitchTimer.Mark("MapOverView.BuildPaths: FindShapefileByName done");
 
                 bool canPublish = !string.IsNullOrEmpty(projPath)
                     && ((!string.IsNullOrEmpty(_pathHdfA) && File.Exists(_pathHdfA))
@@ -721,10 +614,8 @@ namespace HydroExplorer.View
                     // BNDY is exported separately in ResetMapOverview, since it
                     // doesn't depend on HDF and must still run for HMS-only
                     // projects even when this canPublish gate is false.
-                    HydroExplorer.Utils.SwitchTimer.Mark("MapOverView.BuildPaths: before ExportAllAsync");
                     await GeometryExportCoordinator.ExportAllAsync(
                         settingsRepo, projPath, _pathHdfA, _pathHdfB, _pathXS, _pathRiver);
-                    HydroExplorer.Utils.SwitchTimer.Mark("MapOverView.BuildPaths: ExportAllAsync done");
                 }
 
                 // Publish always fires once per distinct project — even when
@@ -739,7 +630,6 @@ namespace HydroExplorer.View
 
                 _lastPublishedProjPath = projPath;
 
-                HydroExplorer.Utils.SwitchTimer.Mark("MapOverView.BuildPaths: publishing PathsReady");
                 _mapState.Publish(new ProjectPaths(
                     ProjPath: projPath,
                     PathXS: _pathXS ?? "",
@@ -763,7 +653,6 @@ namespace HydroExplorer.View
         }
 
 
-
         private async Task ValidateProjectFiles(string projPath, UserSettings settings)
         {
             bool hasHdf = (!string.IsNullOrEmpty(_pathHdfA) && File.Exists(_pathHdfA))
@@ -785,8 +674,6 @@ namespace HydroExplorer.View
             //    });
             //}
         }
-
-
 
 
         private string? FindShapefileByName(string searchText)
@@ -818,7 +705,6 @@ namespace HydroExplorer.View
 
             if (match == null)
             {
-                //System.Diagnostics.Debug.WriteLine($"FindShapefileByName: No shapefile containing '{searchText}' found in '{mapsPath}'.");
                 return null;
             }
 
@@ -884,6 +770,130 @@ namespace HydroExplorer.View
             };
 
             _map.Layers.Add(gageLayer);
+            _ = AddLayerHucAsync();
+        }
+
+
+        // ── USGS HUC8 outline (Calibration tab) ──────────────────────────────
+
+        private const string HucLayerName = "USGS_HUC";
+        private static readonly HttpClient _hucHttp = new() { Timeout = TimeSpan.FromSeconds(20) };
+        private static readonly Dictionary<string, List<IFeature>> _hucCache = new(StringComparer.Ordinal);
+        private MRect? _hucExtent;
+
+        /// <summary>Adds the USGS 8-digit HUC polygon matching the gage's HUC code.</summary>
+        private async Task AddLayerHucAsync()
+        {
+            try
+            {
+                var existing = _map.Layers.FirstOrDefault(l => l.Name == HucLayerName);
+                if (existing != null) _map.Layers.Remove(existing);
+                _hucExtent = null;
+
+                string huc = new string((_currentGage?.HucCode ?? string.Empty).Where(char.IsDigit).ToArray());
+                if (huc.Length < 8) return;
+                huc = huc[..8];
+
+                if (!_hucCache.TryGetValue(huc, out var features))
+                {
+                    features = await FetchHucFeaturesAsync(huc);
+                    if (features.Count > 0) _hucCache[huc] = features;
+                }
+                if (features.Count == 0) return;
+
+                // The gage / project may have changed while the request was running.
+                string current = new string((_currentGage?.HucCode ?? string.Empty).Where(char.IsDigit).ToArray());
+                if (!current.StartsWith(huc, StringComparison.Ordinal)) return;
+
+                MRect? extent = null;
+                foreach (var f in features)
+                    if (f.Extent is { } e) extent = extent == null ? e : extent.Join(e);
+                _hucExtent = extent;
+
+                var layer = new MemoryLayer(HucLayerName)
+                {
+                    Name = HucLayerName,
+                    Features = features,
+                    Enabled = TabControlViewModel.CurrentTopTab == "Calibration",
+                    Style = new StyleCollection
+                    {
+                        Styles =
+                        {
+                            new VectorStyle
+                            {
+                                Fill = new Brush(Color.FromArgb(25, 30, 144, 255)),
+                                Outline = new Pen(Color.FromArgb(255, 30, 144, 255), 2),
+                            },
+                        }
+                    }
+                };
+
+                // Under the project boundary and gage, above the base map.
+                _map.Layers.Insert(1, layer);
+                _mapControl.Refresh();
+
+                if (layer.Enabled) ZoomToHuc();
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"AddLayerHucAsync error: {ex.Message}");
+            }
+        }
+
+        private static async Task<List<IFeature>> FetchHucFeaturesAsync(string huc8)
+        {
+            var result = new List<IFeature>();
+            string url = "https://hydro.nationalmap.gov/arcgis/rest/services/wbd/MapServer/4/query" +
+                         $"?where=huc8%3D%27{huc8}%27&outFields=huc8,name&outSR=4326&f=geojson";
+
+            using var doc = JsonDocument.Parse(await _hucHttp.GetStringAsync(url));
+            if (!doc.RootElement.TryGetProperty("features", out var feats)) return result;
+
+            foreach (var feat in feats.EnumerateArray())
+            {
+                if (!feat.TryGetProperty("geometry", out var geom) || geom.ValueKind != JsonValueKind.Object) continue;
+                string type = geom.GetProperty("type").GetString() ?? string.Empty;
+                var coords = geom.GetProperty("coordinates");
+
+                var polygons = new List<Polygon>();
+                if (type == "Polygon") polygons.Add(ReadPolygon(coords));
+                else if (type == "MultiPolygon") foreach (var p in coords.EnumerateArray()) polygons.Add(ReadPolygon(p));
+
+                foreach (var poly in polygons)
+                    result.Add(new GeometryFeature { Geometry = poly });
+            }
+            return result;
+        }
+
+        private static Polygon ReadPolygon(JsonElement rings)
+        {
+            LinearRing ReadRing(JsonElement ring) => new(ring.EnumerateArray()
+                .Select(pt =>
+                {
+                    var (x, y) = SphericalMercator.FromLonLat(pt[0].GetDouble(), pt[1].GetDouble());
+                    return new Coordinate(x, y);
+                }).ToArray());
+
+            var all = rings.EnumerateArray().Select(ReadRing).ToList();
+            return new Polygon(all[0], all.Skip(1).ToArray());
+        }
+
+        private void ZoomToHuc()
+        {
+            if (_hucExtent is not { } e) return;
+            _map.Navigator.ZoomToBox(e.Grow(e.Width * 0.05, e.Height * 0.05));
+        }
+
+        private async Task ApplyHucVisibilityAsync(string tab)
+        {
+            bool onCalibration = tab == "Calibration";
+            var layer = _map.Layers.FirstOrDefault(l => l.Name == HucLayerName);
+            if (layer != null) layer.Enabled = onCalibration;
+
+            if (onCalibration) ZoomToHuc();
+            else if (_hucExtent != null) await InitView();
+
+            _mapControl.Refresh();
         }
 
     }

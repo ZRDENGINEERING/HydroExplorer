@@ -52,7 +52,7 @@
         <GridSplitter Grid.Column="1" Width="3"
                   HorizontalAlignment="Stretch"
                   Background="{StaticResource DividerBrush}"
-                  Visibility="{Binding ViewModel.ShowChartsRightPane, ElementName=Root,
+                  Visibility="{Binding ViewModel.ShowPlotSplitter, ElementName=Root,
                                Converter={StaticResource BoolToVisibilityConverter}}"/>
 
         <!-- LP3 Plot — HMS Charts bottom tab only -->
@@ -64,13 +64,49 @@
                   Visibility="{Binding ViewModel.ShowLP3Plot, ElementName=Root,
                                Converter={StaticResource BoolToVisibilityConverter}}"/>
 
-        <!-- Omega EM Plot — Info tab bottom chart, right side, only -->
-        <oxy:PlotView x:Name="OmegaPlotView"
+        <!-- Calibration tab bottom chart, right side: peak discharge vs return period
+             (copy of the HMS Charts chart) next to the Omega EM regression plot. -->
+        <Grid Grid.Column="2"
+              Visibility="{Binding ViewModel.ShowOmegaPlot, ElementName=Root,
+                           Converter={StaticResource BoolToVisibilityConverter}}">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="3"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+
+            <oxy:PlotView x:Name="LP3CalPlotView"
+                      Grid.Column="0"
+                      Unloaded="PlotView_Unloaded"
+                      Model="{Binding ViewModel.LP3CalVm.PlotModelLP3, ElementName=Root}"
+                      Background="{StaticResource BackgroundBrushSidePanels}"/>
+
+            <GridSplitter Grid.Column="1" Width="3"
+                      HorizontalAlignment="Stretch"
+                      Background="{StaticResource DividerBrush}"/>
+
+            <oxy:PlotView x:Name="OmegaPlotView"
+                      Grid.Column="2"
+                      Unloaded="PlotView_Unloaded"
+                      Model="{Binding ViewModel.OmegaVm.PlotModelOmegaEm, ElementName=Root}"
+                      Background="{StaticResource BackgroundBrushSidePanels}"/>
+        </Grid>
+
+        <!-- 2D RAS tab: profile-line plot (left) and reference-line hydrographs (right) -->
+        <oxy:PlotView x:Name="Profile2DPlotView"
+                  Grid.Column="0"
+                  Unloaded="PlotView_Unloaded"
+                  Model="{Binding ViewModel.Plot2DVm.ProfileModel, ElementName=Root}"
+                  Background="{StaticResource BackgroundBrushSidePanels}"
+                  Visibility="{Binding ViewModel.Show2DPlots, ElementName=Root,
+                               Converter={StaticResource BoolToVisibilityConverter}}"/>
+
+        <oxy:PlotView x:Name="Reference2DPlotView"
                   Grid.Column="2"
                   Unloaded="PlotView_Unloaded"
-                  Model="{Binding ViewModel.OmegaVm.PlotModelOmegaEm, ElementName=Root}"
+                  Model="{Binding ViewModel.Plot2DVm.ReferenceModel, ElementName=Root}"
                   Background="{StaticResource BackgroundBrushSidePanels}"
-                  Visibility="{Binding ViewModel.ShowOmegaPlot, ElementName=Root,
+                  Visibility="{Binding ViewModel.Show2DPlots, ElementName=Root,
                                Converter={StaticResource BoolToVisibilityConverter}}"/>
 
         <!-- Splitter before reach panel — only relevant on the Main tab, where the
@@ -116,6 +152,57 @@
                     </ItemsControl.ItemTemplate>
                 </ItemsControl>
             </StackPanel>
+        </Border>
+
+
+        <!-- 2D RAS tab: line selector. Replaces the 1D reach check boxes with the
+             plan's profile lines and reference lines (same objects as the table). -->
+        <GridSplitter Grid.Column="3" Width="3"
+                  HorizontalAlignment="Stretch"
+                  Background="{StaticResource DividerBrush}"
+                  Visibility="{Binding ViewModel.Show2DPlots, ElementName=Root,
+                               Converter={StaticResource BoolToVisibilityConverter}}"/>
+
+        <Border Grid.Column="4"
+                MinWidth="120"
+                Background="{StaticResource BackgroundBrushSidePanels}"
+                Visibility="{Binding ViewModel.Show2DPlots, ElementName=Root,
+                             Converter={StaticResource BoolToVisibilityConverter}}">
+            <ScrollViewer VerticalScrollBarVisibility="Auto">
+                <StackPanel Margin="6,6,6,0">
+                    <TextBlock Text="PROFILE LINES"
+                               FontSize="9" FontWeight="Bold"
+                               Foreground="{StaticResource ForegroundBrushDark}"
+                               Margin="0,0,0,6"/>
+                    <ItemsControl ItemsSource="{Binding ViewModel.Plot2DVm.Lines.ProfileLines, ElementName=Root}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <CheckBox Content="{Binding Name}"
+                                          IsChecked="{Binding IsChecked, Mode=TwoWay}"
+                                          FontSize="9"
+                                          Foreground="{StaticResource ForegroundBrush}"
+                                          Margin="0,2,0,2"/>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+
+                    <TextBlock Text="REFERENCE LINES"
+                               FontSize="9" FontWeight="Bold"
+                               Foreground="{StaticResource ForegroundBrushDark}"
+                               Margin="0,10,0,6"/>
+                    <ItemsControl ItemsSource="{Binding ViewModel.Plot2DVm.Lines.ReferenceLines, ElementName=Root}">
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <CheckBox Content="{Binding Name}"
+                                          IsChecked="{Binding IsChecked, Mode=TwoWay}"
+                                          FontSize="9"
+                                          Foreground="{StaticResource ForegroundBrush}"
+                                          Margin="0,2,0,2"/>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </StackPanel>
+            </ScrollViewer>
         </Border>
 
     </Grid>

@@ -159,15 +159,12 @@ namespace HydroExplorer.ViewModel
 
                 try
                 {
-                    HydroExplorer.Utils.SwitchTimer.Mark("PlotViewModel: LoadDataAsync begin");
                     var loadTask = LoadDataAsync(path, token);
                     DataLoadTask = loadTask;
                     await loadTask.ConfigureAwait(false);
-                    HydroExplorer.Utils.SwitchTimer.Mark("PlotViewModel: LoadDataAsync done");
                 }
                 catch (OperationCanceledException)
                 {
-                    System.Diagnostics.Debug.WriteLine("PlotViewModel Base LoadDataAsync cancelled.");
                 }
                 catch (Exception ex)
                 {
@@ -537,7 +534,6 @@ namespace HydroExplorer.ViewModel
             catch (OperationCanceledException)
             {
                 _dataLoaded = false;
-                System.Diagnostics.Debug.WriteLine("LoadDataAsync cancelled.");
             }
             catch (Exception ex)
             {

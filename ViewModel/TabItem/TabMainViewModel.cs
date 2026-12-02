@@ -2,7 +2,7 @@
 {
     internal class TabMainViewModel : TabViewModelBase
     {
-        private string _header = "RAS Tables";
+        private string _header = "1D RAS";
         public override string Header
         {
             get => _header;

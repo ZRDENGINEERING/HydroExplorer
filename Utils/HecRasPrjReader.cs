@@ -126,13 +126,7 @@ namespace HydroExplorer.Utils
                 if (has2D) break; // early exit — enough to know it's 2D
             }
 
-            return (has1D, has2D) switch
-            {
-                (true, true) => ModelDimensions.Mixed,
-                (false, true) => ModelDimensions.TwoDOnly,
-                (true, false) => ModelDimensions.OneDOnly,
-                _ => ModelDimensions.Unknown
-            };
+            return ModelDimensionsStore.FromFlags(has1D, has2D);
         }
 
         /// <summary>
@@ -159,10 +153,10 @@ namespace HydroExplorer.Utils
                 bool has1D = false;
                 bool has2D = false;
 
-                try { has1D = file.Group("/Geometry/Cross Sections").Children().Any(); }
+                try { _ = file.Dataset("/Geometry/Cross Sections/Polyline Points"); has1D = true; }
                 catch { }
 
-                try { has2D = file.Group("/Geometry/2D Flow Areas").Children().Any(); }
+                try { has2D = file.Group("/Geometry/2D Flow Areas").Children().Any(c => c is IH5Group); }
                 catch { }
 
                 return (has1D, has2D);

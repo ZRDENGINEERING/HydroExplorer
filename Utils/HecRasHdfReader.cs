@@ -20,6 +20,11 @@ namespace HydroExplorer.Utils
         public static List<WSELTableOxy> ReadWSELTableOxy(string? hdfPathA, string? hdfPathB, string proName, out string? warning)
         {
             warning = null;
+
+            // 2D-only projects have no steady cross-section results — don't open anything.
+            if (ModelDimensionsStore.IsKnownTwoDOnly(hdfPathA) || ModelDimensionsStore.IsKnownTwoDOnly(hdfPathB))
+                return [];
+
             bool hasA = !string.IsNullOrEmpty(hdfPathA) && File.Exists(hdfPathA);
             bool hasB = !string.IsNullOrEmpty(hdfPathB) && File.Exists(hdfPathB);
 
@@ -162,6 +167,7 @@ namespace HydroExplorer.Utils
         public static List<WSELTableOxy>? ReadWSELTableOxySingle(string planPath, string proName)
         {
             if (string.IsNullOrEmpty(planPath) || !File.Exists(planPath)) return [];
+            if (ModelDimensionsStore.IsKnownTwoDOnly(planPath)) return [];
 
             var (has1D, has2D) = GetModelDimensions(planPath);
             if (has2D && !has1D)
@@ -329,6 +335,8 @@ namespace HydroExplorer.Utils
 
         public static List<string> GetProfileNames(string filePath)
         {
+            if (ModelDimensionsStore.IsKnownTwoDOnly(filePath)) return [];
+
             using var file = OpenHdf(filePath);
 
             if (!HasSteadyResults(file))
@@ -490,10 +498,13 @@ namespace HydroExplorer.Utils
             bool has1D = false;
             bool has2D = false;
 
-            try { has1D = file.Group("/Geometry/Cross Sections").Children().Any(); }
+            // 1D = real cross-section polylines exist (same test the XS exporter uses);
+            // an empty "Cross Sections" group doesn't count.
+            try { _ = file.Dataset("/Geometry/Cross Sections/Polyline Points"); has1D = true; }
             catch { }
 
-            try { has2D = file.Group("/Geometry/2D Flow Areas").Children().Any(); }
+            // 2D = at least one flow-area group (not just stray datasets like "Attributes").
+            try { has2D = file.Group("/Geometry/2D Flow Areas").Children().Any(c => c is IH5Group); }
             catch { }
 
             return (has1D, has2D);

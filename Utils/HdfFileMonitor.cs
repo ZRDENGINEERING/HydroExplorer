@@ -33,6 +33,9 @@ namespace HydroExplorer.Helpers
             if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
             if (_watchers.ContainsKey(path)) return;
 
+            WatchSiblingPlans(path);
+            if (_watchers.ContainsKey(path)) return; // added as a sibling above
+
             string dir = Path.GetDirectoryName(path)!;
             string file = Path.GetFileName(path);
 
@@ -47,7 +50,43 @@ namespace HydroExplorer.Helpers
             watcher.Renamed += (_, e) => OnChanged(e.FullPath);
             _watchers[path] = watcher;
 
-            System.Diagnostics.Debug.WriteLine($"HdfFileMonitor: watching '{file}'");
+        }
+
+        private static readonly System.Text.RegularExpressions.Regex PlanHdf =
+            new(@"\.p\d{2}\.hdf$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+        private readonly HashSet<string> _planFolders = new(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// When any plan HDF is watched, watch every plan HDF in the same project
+        /// folder too (not just the active one), plus new plans HEC-RAS creates later.
+        /// </summary>
+        private void WatchSiblingPlans(string path)
+        {
+            if (!PlanHdf.IsMatch(path)) return;
+            string dir = Path.GetDirectoryName(Path.GetFullPath(path))!;
+            if (!_planFolders.Add(dir)) return;
+
+            try
+            {
+                foreach (var f in Directory.EnumerateFiles(dir, "*.hdf").Where(f => PlanHdf.IsMatch(f)))
+                    Watch(f);
+
+                var folder = new FileSystemWatcher(dir, "*.hdf")
+                {
+                    NotifyFilter = NotifyFilters.FileName,
+                    EnableRaisingEvents = true
+                };
+                folder.Created += (_, e) =>
+                {
+                    if (PlanHdf.IsMatch(e.FullPath)) { Watch(e.FullPath); OnChanged(e.FullPath); }
+                };
+                _watchers[dir + "|plans"] = folder;
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"HdfFileMonitor: watching sibling plans failed: {ex.Message}");
+            }
         }
 
         public void Unwatch(string? path)
@@ -71,6 +110,7 @@ namespace HydroExplorer.Helpers
         {
             foreach (var path in _watchers.Keys.ToList())
                 Unwatch(path);
+            _planFolders.Clear();
         }
 
         private void OnChanged(string path)

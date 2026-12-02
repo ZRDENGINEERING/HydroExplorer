@@ -36,11 +36,6 @@ namespace HydroExplorer.View
         public string? proName = string.Empty;
         public string filePath = string.Empty;
 
-        private readonly List<HecRasProfileWselResult> itemsSourceA = [];
-        private readonly List<HecRasProfileWselResult> itemsSourceB = [];
-
-
-
 
 
         public DataGridView()
@@ -70,7 +65,6 @@ namespace HydroExplorer.View
                 Dispatcher.Invoke(() =>
                 {
                     _allWselData = PlotVm.WselData ?? [];
-                    //UpdateColumnHeaders();
                     ApplyReachFilter();
                 });
             };
@@ -80,7 +74,6 @@ namespace HydroExplorer.View
                 if (PlotVm.WselData != null && PlotVm.WselData.Count > 0)
                 {
                     _allWselData = PlotVm.WselData;
-                    //UpdateColumnHeaders();
                 }
                 ApplyReachFilter();
                 BuildColumnContextMenu();
@@ -90,15 +83,12 @@ namespace HydroExplorer.View
             {
                 if (!(bool)e.NewValue) return;
 
-                //System.Diagnostics.Debug.WriteLine($"DataGridView.IsVisibleChanged: WselData count={PlotVm.WselData?.Count ?? 0}");
 
                 await LoadSettingsDataGrid(fresh: true);
-                //UpdateColumnHeaders();
 
                 if (PlotVm.WselData != null && PlotVm.WselData.Count > 0)
                 {
                     _allWselData = PlotVm.WselData;
-                    //UpdateColumnHeaders();
                 }
 
                 ApplyReachFilter();
@@ -111,19 +101,16 @@ namespace HydroExplorer.View
             {
                 planNameA = nameA;
                 planNameB = nameB;
-                //UpdateColumnHeaders();
             });
 
             EventBus.HdfFileASelected += (_, name) => Dispatcher.Invoke(() =>
             {
                 planNameA = name;
-                //UpdateColumnHeaders();
             });
 
             EventBus.HdfFileBSelected += (_, name) => Dispatcher.Invoke(() =>
             {
                 planNameB = name;
-                //UpdateColumnHeaders();
             });
 
             Unloaded += (s, e) =>
@@ -186,7 +173,6 @@ namespace HydroExplorer.View
             Dispatcher.Invoke(() =>
             {
                 _allWselData = PlotVm.WselData ?? [];
-                //UpdateColumnHeaders();
             });
         }
 
@@ -256,7 +242,6 @@ namespace HydroExplorer.View
                 hdfPathB = liveHdfPathB;
 
                 if (overrideProName != null) proName = overrideProName;
-                //UpdateColumnHeaders();
                 WatchCurrentHdfPaths();
             }
             catch (Exception ex)
@@ -332,54 +317,6 @@ namespace HydroExplorer.View
             proName = project.ProName;
         }
 
-        public static HecRasProfileWselResult GetStaInfo(List<HecRasProfileWselResult> calcComp)
-            => calcComp.ElementAt(11);
-
-        public List<HecRasProfileWselResult> CalcCompare()
-        {
-            int resN1 = itemsSourceA.Count;
-            int resN2 = itemsSourceB.Count;
-            int resN = Math.Min(resN1, resN2);
-            var results = new List<HecRasProfileWselResult>(resN);
-
-            if (resN1 != resN2)
-            {
-                var arr1 = itemsSourceA.Take(resN).Select(x => x.RiverSta).ToArray();
-                var arr2 = itemsSourceB.Take(resN).Select(x => x.RiverSta).ToArray();
-
-                for (int i = 0; i < resN; i++)
-                {
-                    string rsta = resN1 > resN2 ? arr2[i] : arr1[i];
-                    int idx1 = Array.IndexOf(arr1, rsta);
-                    int idx2 = Array.IndexOf(arr2, rsta);
-                    double delta = (idx1 >= 0 && idx2 >= 0)
-                        ? itemsSourceB[idx2].WSElev - itemsSourceA[idx1].WSElev
-                        : 0;
-                    results.Add(new HecRasProfileWselResult
-                    {
-                        RiverSta = rsta,
-                        WSElev = Math.Round(delta, 2),
-                        DELTA = Math.Round(delta, 2)
-                    });
-                }
-            }
-            else
-            {
-                for (int i = 0; i < resN; i++)
-                    results.Add(new HecRasProfileWselResult
-                    {
-                        RiverSta = itemsSourceA[i].RiverSta,
-                        WSElev = Math.Round(itemsSourceB[i].WSElev - itemsSourceA[i].WSElev, 2),
-                    });
-            }
-            return results;
-        }
-
-        private void Click_Me(object sender, RoutedEventArgs e)
-        {
-            if (sender is not Button btn) return;
-            MessageBox.Show(btn.Content.ToString() + " button clicked");
-        }
 
         private void DgSimpleSlctChanged(object sender, SelectionChangedEventArgs e)
         {
@@ -407,25 +344,6 @@ namespace HydroExplorer.View
             _selectionVm.SetSelection(current, primary?.RiverSta, primary?.DELTA ?? 0, SelectionSource.Table);
         }
 
-        private void UpdateColumnHeaders()
-        {
-            var nameA = string.IsNullOrEmpty(planNameA) ? "HDF A" : planNameA;
-            var nameB = string.IsNullOrEmpty(planNameB) ? "HDF B" : planNameB;
-
-            foreach (var col in dgSimple.Columns)
-            {
-                var h = col.Header?.ToString() ?? "";
-                if (h == "QTotal A" || (h.StartsWith("QTotal (") && h.Contains(nameA)))
-                    col.Header = $"QTotal ({nameA})";
-                else if (h == "WSElev A" || (h.StartsWith("WSElev (") && h.Contains(nameA)))
-                    col.Header = $"WSElev ({nameA})";
-                else if (h == "QTotal B" || (h.StartsWith("QTotal (") && h.Contains(nameB)))
-                    col.Header = $"QTotal ({nameB})";
-                else if (h == "WSElev B" || (h.StartsWith("WSElev (") && h.Contains(nameB)))
-                    col.Header = $"WSElev ({nameB})";
-            }
-        }
-
 
         private void OnReachSelectionChanged(object? sender, PropertyChangedEventArgs e)
         {
@@ -439,9 +357,6 @@ namespace HydroExplorer.View
                 .Where(r => r.IsSelected)
                 .Select(r => r.ReachId)
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-            //System.Diagnostics.Debug.WriteLine(
-            //    $"ApplyReachFilter: _allWselData={_allWselData.Count} selectedReaches=[{string.Join(",", selectedReaches)}] PlotVm.Reaches={PlotVm.Reaches.Count}");
 
             var visible = _filterToMap ? _mapState.VisibleStations : null;
             var known = _mapState.KnownStations;
@@ -491,7 +406,6 @@ namespace HydroExplorer.View
                 finally { _suppressRowSelectionEvent = false; }
             }
 
-            //System.Diagnostics.Debug.WriteLine($"ApplyReachFilter: dgSimple.ItemsSource count={((System.Collections.IList?)dgSimple.ItemsSource)?.Count ?? 0}");
         }
     }
 

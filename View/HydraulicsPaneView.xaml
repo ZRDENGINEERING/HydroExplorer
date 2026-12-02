@@ -73,7 +73,7 @@
 
                 
                 
-                <TextBlock FontSize="10" Margin="10,4,0,0"
+                <TextBlock x:Name="lblProfile" FontSize="10" Margin="10,4,0,0"
                            Foreground="{StaticResource ForegroundBrush}">Profile:</TextBlock>
                 <ComboBox Name="cboxProfiles"
                           FontSize="10" Background="#543d05" BorderThickness="0"

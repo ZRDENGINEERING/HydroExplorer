@@ -21,7 +21,7 @@ namespace HydroExplorer
             {
                 try
                 {
-                    bool isChartsTab = topTabHeader == "HMS Charts" || topTabHeader == "Info";
+                    bool isChartsTab = topTabHeader == "HMS Charts" || topTabHeader == "Info" || topTabHeader == "Calibration";
                     bool isRealChange = topTabHeader != _lastTopTabHeader;
                     _lastTopTabHeader = topTabHeader;
 

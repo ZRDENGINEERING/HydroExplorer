@@ -22,9 +22,23 @@ namespace HydroExplorer.ViewModel.TabBotItem
         public CreagerPlotViewModel CreagerVm { get; }
 
         public LP3PlotViewModel LP3Vm { get; }
+        // Second instance of the HMS Charts peak-discharge vs return-period chart, for the
+        // Calibration tab (an OxyPlot model can only be bound to one PlotView).
+        public LP3PlotViewModel LP3CalVm { get; }
         public LP3PlotViewModel RtnVm { get; }
 
         public OmegaPlotViewModel OmegaVm { get; }
+
+        // 2D RAS tab: profile-line and reference-line plots + their check boxes
+        // (which replace the 1D reach check boxes).
+        public Plot2DViewModel Plot2DVm { get; }
+
+        private bool _show2DPlots = false;
+        public bool Show2DPlots
+        {
+            get => _show2DPlots;
+            set { _show2DPlots = value; OnPropertyChanged(); OnPropertyChanged(nameof(ShowPlotSplitter)); }
+        }
 
         private bool _showProfilePlot = true;
         public bool ShowProfilePlot
@@ -39,7 +53,7 @@ namespace HydroExplorer.ViewModel.TabBotItem
         public bool ShowLP3Plot
         {
             get => _showLP3Plot;
-            set { _showLP3Plot = value; OnPropertyChanged(); OnPropertyChanged(nameof(ShowChartsRightPane)); }
+            set { _showLP3Plot = value; OnPropertyChanged(); OnPropertyChanged(nameof(ShowChartsRightPane)); OnPropertyChanged(nameof(ShowPlotSplitter)); }
         }
 
 
@@ -50,18 +64,21 @@ namespace HydroExplorer.ViewModel.TabBotItem
             set { _showReturnPlot = value; OnPropertyChanged(); }
         }
 
-        // Omega EM plot — shown only on the Info tab's bottom chart (right side).
+        // Omega EM plot — shown only on the Calibration tab's bottom chart (right side).
         private bool _showOmegaPlot = false;
         public bool ShowOmegaPlot
         {
             get => _showOmegaPlot;
-            set { _showOmegaPlot = value; OnPropertyChanged(); OnPropertyChanged(nameof(ShowChartsRightPane)); }
+            set { _showOmegaPlot = value; OnPropertyChanged(); OnPropertyChanged(nameof(ShowChartsRightPane)); OnPropertyChanged(nameof(ShowPlotSplitter)); }
         }
 
         // True whenever either right-side plot (LP3 on HMS Charts, Omega on
-        // Info) is active — drives the shared Creager pane + splitter, which
+        // Calibration) is active — drives the shared Creager pane + splitter, which
         // sit to the left of whichever one is currently showing.
         public bool ShowChartsRightPane => ShowLP3Plot || ShowOmegaPlot;
+
+        // Splitter between the left and right plots: the charts pair, or the two 2D plots.
+        public bool ShowPlotSplitter => ShowChartsRightPane || Show2DPlots;
 
         // Latest WSEL data + selected profile, cached so the Creager point can be
         // recomputed without re-reading the HDF every time the profile changes.
@@ -73,22 +90,27 @@ namespace HydroExplorer.ViewModel.TabBotItem
             PlotVm = App.ServiceProvider.GetRequiredService<PlotViewModel>();
             CreagerVm = new CreagerPlotViewModel();
             LP3Vm = new LP3PlotViewModel();
+            LP3CalVm = new LP3PlotViewModel();
             OmegaVm = new OmegaPlotViewModel();
+            Plot2DVm = new Plot2DViewModel();
 
 
             var current = TabControlViewModel.CurrentTopTab;
-            ShowProfilePlot = current == "RAS Tables";
-            // LP3 lives on HMS Charts only now — Info gets Omega instead.
+            ShowProfilePlot = current == "1D RAS";
+            Show2DPlots = current == "2D RAS";
+            // LP3 lives on HMS Charts only — the Omega plot goes with the Calibration tab.
             ShowLP3Plot = current == "HMS Charts";
-            ShowOmegaPlot = current == "Info";
+            ShowOmegaPlot = current == "Calibration";
 
             EventBus.TopTabChanged += topTab =>
             {
                 System.Windows.Application.Current.Dispatcher.Invoke(() =>
                 {
-                    ShowProfilePlot = topTab == "RAS Tables";
+                    ShowProfilePlot = topTab == "1D RAS";
+                    Show2DPlots = topTab == "2D RAS";
                     ShowLP3Plot = topTab == "HMS Charts";
-                    ShowOmegaPlot = topTab == "Info";
+                    ShowOmegaPlot = topTab == "Calibration";
+                    OnPropertyChanged(nameof(ShowPlotSplitter));
                 });
             };
 

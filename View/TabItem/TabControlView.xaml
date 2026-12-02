@@ -11,11 +11,18 @@
 
 
     <UserControl.Resources>
+        <BooleanToVisibilityConverter x:Key="BoolToVisibilityConverter"/>
         <DataTemplate DataType="{x:Type vm:TabInfoViewModel}">
             <views:TabInfoView/>
         </DataTemplate>
         <DataTemplate DataType="{x:Type vm:TabMainViewModel}">
             <views:TabMainView/>
+        </DataTemplate>
+        <DataTemplate DataType="{x:Type vm:TabMain2DViewModel}">
+            <views:TabMain2DView/>
+        </DataTemplate>
+        <DataTemplate DataType="{x:Type vm:TabCalibrationViewModel}">
+            <views:TabCalibrationView/>
         </DataTemplate>
         <DataTemplate DataType="{x:Type vm:TabChartViewModel}">
             <views:TabChartView/>
@@ -36,6 +43,7 @@
         <TabControl.ItemContainerStyle>
             <Style TargetType="TabItem" BasedOn="{StaticResource NoOffsetTabItem}">
                 <Setter Property="Header" Value="{Binding Header}"/>
+                <Setter Property="Visibility" Value="{Binding IsVisible, Converter={StaticResource BoolToVisibilityConverter}}"/>
             </Style>
         </TabControl.ItemContainerStyle>
 

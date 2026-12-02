@@ -1,4 +1,5 @@
 ﻿using HydroExplorer.Helpers;
+using HydroExplorer.ViewModel.TabItem;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
@@ -16,6 +17,7 @@ namespace HydroExplorer.ViewModel.TabBotItem
         public ObservableCollection<TabBotItemViewModel> Tabs { get; set; }
 
         private TabBotItemViewModel? _chartTab;
+        private string? _lastTopTab;
 
 
 
@@ -33,7 +35,8 @@ namespace HydroExplorer.ViewModel.TabBotItem
             new TabBotItemViewModel { Header = "Output", Content = new TabBotOutputViewModel() },
         ];
 
-            SelectedTab = Tabs[0];
+            // Info opens on the Output (debug) tab.
+            SelectedTab = TabControlViewModel.CurrentTopTab == "Info" ? Tabs[1] : Tabs[0];
 
             EventBus.TopTabChanged += OnTopTabChanged;
 
@@ -48,14 +51,19 @@ namespace HydroExplorer.ViewModel.TabBotItem
         {
             System.Windows.Application.Current.Dispatcher.Invoke(() =>
             {
-                bool isChartsTab = topTabHeader == "HMS Charts" || topTabHeader == "Info";
+                // Entering Info shows Output; leaving it for another tab goes back to Chart.
+                bool wasInfo = _lastTopTab == "Info";
+                if (topTabHeader == "Info" && !wasInfo) SelectedTab = Tabs[1];
+                else if (topTabHeader != "Info" && wasInfo) SelectedTab = Tabs[0];
+                _lastTopTab = topTabHeader;
+
+                bool isChartsTab = topTabHeader == "HMS Charts" || topTabHeader == "Info" || topTabHeader == "Calibration";
 
                 if (isChartsTab)
                 {
                     if (_chartTab!.Content == null)
                     {
                         _chartTab.Content = new TabBotChartsViewModel();
-                        System.Diagnostics.Debug.WriteLine("  created TabBotChartsViewModel");
                     }
                     _chartTab.Header = "Chart";
                 }
@@ -68,8 +76,8 @@ namespace HydroExplorer.ViewModel.TabBotItem
 
 
 
-        private TabBotItemViewModel _selectedTab;
-        public TabBotItemViewModel SelectedTab
+        private TabBotItemViewModel? _selectedTab;
+        public TabBotItemViewModel? SelectedTab
         {
             get => _selectedTab;
             set

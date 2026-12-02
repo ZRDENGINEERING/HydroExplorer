@@ -124,7 +124,7 @@ namespace HydroExplorer.Utils
         }
 
         /// <summary>
-        /// Reads RIVER.shp for a project and returns its extent centroid as (lon, lat).
+        /// Reads RIVER.shp (or BNDY.shp when there is none) and returns its extent centroid as (lon, lat).
         /// Uses the path already resolved and cached by MapOverView.BuildPaths in
         /// ProjectSettings.SpatialRiverPath — avoids re-deriving the Spatial directory
         /// independently, which previously caused a mismatch for deeply nested projects
@@ -132,29 +132,23 @@ namespace HydroExplorer.Utils
         /// </summary>
         private static (double lon, double lat)? GetProjectCentroid(ProjectSettings projSettings)
         {
-            string pathRiver = projSettings.SpatialRiverPath;
-
-            if (string.IsNullOrEmpty(pathRiver) || !File.Exists(pathRiver))
+            // 1D models have RIVER.shp; 2D models have no river line, so fall back to
+            // the boundary (BNDY.shp, the 2D flow area perimeter).
+            foreach (string path in new[] { projSettings.SpatialRiverPath, projSettings.SpatialBndyPath })
             {
-                //System.Diagnostics.Debug.WriteLine($"USGSReader: RIVER.shp not found at '{pathRiver}'.");
-                return null;
+                if (string.IsNullOrEmpty(path) || !File.Exists(path)) continue;
+                try
+                {
+                    var shp = new ShapeFile(path, true);
+                    if (shp.GetExtent() is not { } extent) continue;
+                    return ((extent.MaxX + extent.MinX) / 2, (extent.MaxY + extent.MinY) / 2);
+                }
+                catch (Exception)
+                {
+                    // try the next shapefile
+                }
             }
-
-            try
-            {
-                var shp = new ShapeFile(pathRiver, true);
-                if (shp.GetExtent() is not { } extent) return null;
-
-                double lon = (extent.MaxX + extent.MinX) / 2;
-                double lat = (extent.MaxY + extent.MinY) / 2;
-
-                return (lon, lat);
-            }
-            catch (Exception)
-            {
-                //System.Diagnostics.Debug.WriteLine($"USGSReader: failed to read RIVER.shp centroid — {ex.Message}");
-                return null;
-            }
+            return null;
         }
 
         /// <summary>

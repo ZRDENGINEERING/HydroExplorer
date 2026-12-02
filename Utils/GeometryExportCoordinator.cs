@@ -19,6 +19,13 @@ namespace HydroExplorer.Helpers
     /// </summary>
     public static class GeometryExportCoordinator
     {
+        // Uses the model type stored in the project JSON; the HDF is only opened the
+        // first time. A failed read isn't stored and counts as "not 2D-only", so it
+        // can't suppress a 1D export.
+        private static async Task<bool> Is2DOnlyAsync(IUserSettingsRepo settingsRepo, string projKey, string hdfPath)
+            => ModelDimensionsStore.IsKnownTwoDOnly(hdfPath) ||
+               await ModelDimensionsStore.GetOrReadAsync(settingsRepo, projKey, hdfPath) == ModelDimensions.TwoDOnly;
+
         public static string? ResolveHdfPath(string? pathHdfA, string? pathHdfB) =>
             !string.IsNullOrEmpty(pathHdfA) && File.Exists(pathHdfA) ? pathHdfA :
             !string.IsNullOrEmpty(pathHdfB) && File.Exists(pathHdfB) ? pathHdfB :
@@ -42,6 +49,9 @@ namespace HydroExplorer.Helpers
                 if (string.IsNullOrEmpty(hdfPath)) return false;
                 if (string.IsNullOrEmpty(pathXS)) return false;
                 if (File.Exists(pathXS)) return true;
+
+                // 2D-only models have no 1D cross sections — don't even try.
+                if (await Is2DOnlyAsync(settingsRepo, projKey, hdfPath)) return false;
 
                 System.Diagnostics.Debug.WriteLine($"GeometryExportCoordinator: XS FILE DOES NOT EXIST — CREATING @ {pathXS}");
 
@@ -103,6 +113,9 @@ namespace HydroExplorer.Helpers
                 if (string.IsNullOrEmpty(pathRiver)) return false;
                 if (File.Exists(pathRiver)) return true;
 
+                // 2D-only models have no river centerlines — don't even try.
+                if (await Is2DOnlyAsync(settingsRepo, projKey, hdfPath)) return false;
+
                 System.Diagnostics.Debug.WriteLine($"GeometryExportCoordinator try: CL FILE DOES NOT EXIST — CREATING @ {pathRiver}");
 
                 string projDir = Path.GetDirectoryName(hdfPath) ?? string.Empty;
@@ -157,13 +170,20 @@ namespace HydroExplorer.Helpers
             string projKey,
             string? pathSubBasins,
             string? pathBNDY,
-            string? pathXS)
+            string? pathXS,
+            string? pathHdfA = null,
+            string? pathHdfB = null)
         {
             try
             {
                 if (string.IsNullOrEmpty(pathSubBasins) || !File.Exists(pathSubBasins))
                 {
                     if (!string.IsNullOrEmpty(pathBNDY) && File.Exists(pathBNDY)) return true;
+
+                    // 2D models: default the boundary to the 2D flow area perimeter.
+                    if (!string.IsNullOrEmpty(pathBNDY) &&
+                        await TryExport2DPerimeterAsync(settingsRepo, projKey, pathHdfA, pathHdfB, pathBNDY))
+                        return true;
                     if (string.IsNullOrEmpty(pathXS) || !File.Exists(pathXS)) return false;
 
                     return await PromptForNhdBoundaryAsync(settingsRepo, projKey, pathXS, pathBNDY);
@@ -198,6 +218,48 @@ namespace HydroExplorer.Helpers
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine($"GeometryExportCoordinator: ExportShpBndyAsync error: {ex.Message}");
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Writes BNDY.shp from the 2D flow area perimeter(s) when the plan has 2D areas.
+        /// Source projection: the project's cached SourceEpsg, else the one stored in
+        /// the geometry HDF. Runs on the calling (UI) thread — PureHDF reads aren't
+        /// safe to overlap with the app's other HDF reads.
+        /// </summary>
+        private static async Task<bool> TryExport2DPerimeterAsync(
+            IUserSettingsRepo settingsRepo, string projKey, string? pathHdfA, string? pathHdfB, string pathBNDY)
+        {
+            try
+            {
+                string? planHdf = ResolveHdfPath(pathHdfA, pathHdfB);
+                if (planHdf == null) return false;
+
+                string? geomHdf = HecRasPrjReader.ResolveGeomHdf(planHdf);
+                if (geomHdf == null) return false;
+
+                bool has2D;
+                if (ModelDimensionsStore.TryGetKnown(planHdf, out var knownDims) && knownDims != ModelDimensions.Unknown)
+                    has2D = knownDims == ModelDimensions.TwoDOnly || knownDims == ModelDimensions.Mixed;
+                else
+                    has2D = HecRasHdfReader.GetModelDimensions(geomHdf).Item2;
+                if (!has2D) return false;
+
+                string? wkt = null;
+                var settings = await settingsRepo.GetSettings();
+                if (!string.IsNullOrEmpty(projKey) &&
+                    settings.Projects.TryGetValue(projKey, out var proj) && proj.SourceEpsg is > 0)
+                    wkt = GISUtil.FetchWkt(proj.SourceEpsg.Value);
+
+                wkt ??= HecRas2DHdfReader.TryReadProjectionWkt(geomHdf);
+                if (string.IsNullOrEmpty(wkt)) return false;
+
+                return ExporterPerimeter2D.Export(geomHdf, pathBNDY, wkt);
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"GeometryExportCoordinator: 2D perimeter boundary failed: {ex.Message}");
                 return false;
             }
         }
@@ -287,7 +349,7 @@ namespace HydroExplorer.Helpers
             await ExportShpRiverAsync(settingsRepo, projKey, pathHdfA, pathHdfB, pathRiver);
 
             if (pathSubBasins != null || pathBNDY != null)
-                await ExportShpBndyAsync(settingsRepo, projKey, pathSubBasins, pathBNDY, pathXS);
+                await ExportShpBndyAsync(settingsRepo, projKey, pathSubBasins, pathBNDY, pathXS, pathHdfA, pathHdfB);
         }
 
         /// <summary>

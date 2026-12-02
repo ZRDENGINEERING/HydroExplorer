@@ -16,7 +16,6 @@ namespace HydroExplorer.View
             => PropertyChanged?.Invoke(this, new System.ComponentModel.PropertyChangedEventArgs(name));
 
 
-
         public string Path { get; init; } = string.Empty;
         public string DisplayName { get; init; } = string.Empty;
         public bool IsFolder { get; init; }
@@ -79,14 +78,11 @@ namespace HydroExplorer.View
 
             EventBus.ProjPathChanged += async path =>
             {
-                HydroExplorer.Utils.SwitchTimer.Mark("Tree ProjPathChanged: begin");
                 var settings = await _settingsRepo.GetSettings();
                 string targetPath = ResolveTargetPath(settings);
-                HydroExplorer.Utils.SwitchTimer.Mark("Tree ProjPathChanged: ResolveTargetPath done");
 
                 await Dispatcher.InvokeAsync(async () =>
                 {
-                    HydroExplorer.Utils.SwitchTimer.Mark("Tree ProjPathChanged: UI part begin");
                     string normalizedPath = PathHelpers.NormalizeProjKey(settings.LastProjPath);
 
                     if (FileExtensionFilter == ".prj" && !string.IsNullOrEmpty(normalizedPath))
@@ -106,7 +102,6 @@ namespace HydroExplorer.View
 
             EventBus.RecentProjectSelected += async path =>
             {
-                HydroExplorer.Utils.SwitchTimer.Mark("Tree RecentProjectSelected: begin");
                 var settings = await _settingsRepo.GetSettingsFresh();
                 string targetPath = string.Empty;
 
@@ -136,8 +131,6 @@ namespace HydroExplorer.View
             };
 
 
-
-
             Unloaded += (s, e) =>
             {
                 _watcher?.Dispose();
@@ -149,7 +142,6 @@ namespace HydroExplorer.View
                     _refreshCts = null;
                 }
             };
-
 
 
         }
@@ -226,7 +218,6 @@ namespace HydroExplorer.View
             if (!string.IsNullOrEmpty(expandToDir))
                 await ExpandToPath(expandToDir);
         }
-
 
 
         private void UpdateRootHeader()
@@ -316,7 +307,6 @@ namespace HydroExplorer.View
             {
                 await Task.Delay(500, token);
                 await Dispatcher.InvokeAsync(RefreshTree);
-                //System.Diagnostics.Debug.WriteLine($"FilteredTreeView ({FileExtensionFilter}): RefreshTree completed");
 
             }
             catch (OperationCanceledException) { }
@@ -452,8 +442,6 @@ namespace HydroExplorer.View
             foreach (var (path, node) in existingFiles.Where(kv => !currentFiles.Contains(kv.Key)))
                 item.Items.Remove(node);
         }
-
-
 
 
         private string ResolveTargetPath(UserSettings settings)
@@ -654,7 +642,6 @@ namespace HydroExplorer.View
             switch (ext)
             {
                 case ".prj":
-                    //System.Diagnostics.Debug.WriteLine($"[FilteredTreeView .prj] path={path}");
                     if (HecRasPrjReader.IsHecRasProjectFile(path))
                     {
                         // SaveProjPathAsync publishes EventBus.ProjPathSelected itself
@@ -667,13 +654,11 @@ namespace HydroExplorer.View
                     break;
 
                 case ".hms":
-                    //System.Diagnostics.Debug.WriteLine($"[FilteredTreeView .hms] path={path}");
                     await SaveHmsPathAsync(path);
                     SetSingleActive(path);
                     break;
 
                 case ".run":
-                    //System.Diagnostics.Debug.WriteLine($"[FilteredTreeView .run] path={path}");
                     await SaveHmsPathAsync(path);
                     SetSingleActive(path);
                     break;

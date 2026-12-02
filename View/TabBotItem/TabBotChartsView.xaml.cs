@@ -45,6 +45,8 @@ namespace HydroExplorer.View.TabBotItem
                 ProfilePlotView.Model = null;
                 CreagerPlotView.Model = null;
                 LP3PlotView.Model = null;
+                Profile2DPlotView.Model = null;
+                Reference2DPlotView.Model = null;
             };
         }
         private void PlotView_Unloaded(object sender, RoutedEventArgs e)

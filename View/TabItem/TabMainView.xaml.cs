@@ -15,14 +15,23 @@ namespace HydroExplorer.View.TabItem
             InitializeComponent();
             DataContext = this;
 
+            HostSharedMap(MapContainer);
+        }
+
+        /// <summary>
+        /// Puts the session's single map into <paramref name="container"/>. Shared by
+        /// the 1D RAS and 2D RAS tabs so switching between them keeps the same map.
+        /// </summary>
+        internal static void HostSharedMap(ContentControl container)
+        {
             _mapView ??= new MapView();
 
-            // The previous TabMainView may still be holding the map; a WPF element
+            // The previous host may still be holding the map; a WPF element
             // can only have one logical parent, so release it first.
             if (_mapView.Parent is ContentControl previous)
                 previous.Content = null;
 
-            MapContainer.Content = _mapView;
+            container.Content = _mapView;
         }
 
         private void DataGridView_PreviewMouseWheel(object sender, System.Windows.Input.MouseWheelEventArgs e)

@@ -37,6 +37,12 @@ namespace HydroExplorer.Helpers
         public string ModelName { get; set; } = string.Empty;
         
         
+        // ModelKind: "1D", "2D" or "Mixed" - what kind of model this project is, and the plan
+        // file it was read from. Written once (see ModelDimensionsStore) so nothing
+        // has to open the HDF again to find out.
+        public string ModelKind { get; set; } = string.Empty;
+        public string ModelKindPlan { get; set; } = string.Empty;
+
         public string DssPath { get; set; } = string.Empty;
         public string DssPathB { get; set; } = string.Empty;
 

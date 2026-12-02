@@ -153,25 +153,22 @@ namespace HydroExplorer.ViewModel.TabItem
             SettingsRepo = settingsRepo;
             _ = ValidateAndLoadRecentProjectsAsync();
 
-            EventBus.ProjPathChanged += async path =>
+            // A project switch raises both ProjPathSelected and ProjPathChanged for the
+            // same path; refresh the info once.
+            string? lastInfoPath = null;
+            DateTime lastInfoAt = DateTime.MinValue;
+            async void RefreshInfo(string path)
             {
-                HydroExplorer.Utils.SwitchTimer.Mark("TabInfo ProjPathChanged: begin");
-                await LoadRecentProjectsAsync();
-                HydroExplorer.Utils.SwitchTimer.Mark("TabInfo ProjPathChanged: LoadRecentProjectsAsync done");
-                System.Windows.Application.Current.Dispatcher.Invoke(() =>
-                    PopulateProjectInfo(path));
-                HydroExplorer.Utils.SwitchTimer.Mark("TabInfo ProjPathChanged: PopulateProjectInfo done");
-            };
+                if (string.Equals(path, lastInfoPath, StringComparison.OrdinalIgnoreCase) &&
+                    DateTime.UtcNow - lastInfoAt < TimeSpan.FromSeconds(2)) return;
+                lastInfoPath = path;
+                lastInfoAt = DateTime.UtcNow;
 
-            EventBus.ProjPathSelected += async path =>
-            {
-                HydroExplorer.Utils.SwitchTimer.Mark("TabInfo ProjPathSelected: begin");
                 await LoadRecentProjectsAsync();
-                HydroExplorer.Utils.SwitchTimer.Mark("TabInfo ProjPathSelected: LoadRecentProjectsAsync done");
-                System.Windows.Application.Current.Dispatcher.Invoke(() =>
-                    PopulateProjectInfo(path));
-                HydroExplorer.Utils.SwitchTimer.Mark("TabInfo ProjPathSelected: PopulateProjectInfo done");
-            };
+                System.Windows.Application.Current.Dispatcher.Invoke(() => PopulateProjectInfo(path));
+            }
+            EventBus.ProjPathChanged += RefreshInfo;
+            EventBus.ProjPathSelected += RefreshInfo;
 
             EventBus.RunPathSelected += async path =>
             {
@@ -265,7 +262,6 @@ namespace HydroExplorer.ViewModel.TabItem
             try
             {
                 EventBus.ForceMapRebuild = System.Windows.Input.Keyboard.Modifiers.HasFlag(System.Windows.Input.ModifierKeys.Shift);
-                HydroExplorer.Utils.SwitchTimer.Start("OpenRecentProject " + entry.Key);
                 await Task.Delay(50, token);   // brief debounce for rapid clicks
                 if (token.IsCancellationRequested) return;
 
@@ -297,13 +293,9 @@ namespace HydroExplorer.ViewModel.TabItem
                 settings.ProjName = proj.ProjName;
                 await SettingsRepo.SaveSettings(settings);
 
-                HydroExplorer.Utils.SwitchTimer.Mark("OpenRecentProject: settings saved, publishing events");
                 EventBus.PublishProjPath(entry.Key);
-                HydroExplorer.Utils.SwitchTimer.Mark("OpenRecentProject: ProjPathSelected handlers returned");
                 EventBus.PublishProjPathChanged(entry.Key);
-                HydroExplorer.Utils.SwitchTimer.Mark("OpenRecentProject: ProjPathChanged handlers returned");
                 EventBus.PublishRecentProjectSelected(entry.Key);
-                HydroExplorer.Utils.SwitchTimer.Mark("OpenRecentProject: events published (handlers ran to first await)");
 
                 await LoadRecentProjectsAsync(entry.Key);
 
@@ -393,7 +385,7 @@ namespace HydroExplorer.ViewModel.TabItem
                 string? hmsPathResolved = null;
 
                 if (!string.IsNullOrEmpty(proj?.ProjName))
-                    ProjName = proj?.ProjName;
+                    ProjName = proj?.ProjName ?? string.Empty;
 
                 if (!string.IsNullOrEmpty(proj?.HmsPath) && File.Exists(proj.HmsPath))
                 {
@@ -434,6 +426,10 @@ namespace HydroExplorer.ViewModel.TabItem
                         {
                             DrainageAreaSqMi = totalAreaSqMi.Value.ToString("F2");
                             DrainageAreaAcre = (totalAreaSqMi.Value * 640.0).ToString("F1");
+                            // Regression input: prefill the drainage area from the HMS basin
+                            // (a value the user already entered/saved is kept).
+                            if (string.IsNullOrWhiteSpace(OmegaArea))
+                                OmegaArea = DrainageAreaSqMi;
                         }
                         else
                         {

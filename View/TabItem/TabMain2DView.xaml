@@ -1,0 +1,29 @@
+<UserControl x:Class="HydroExplorer.View.TabItem.TabMain2DView"
+      xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" 
+      xmlns:d="http://schemas.microsoft.com/expression/blend/2008" 
+      xmlns:view="clr-namespace:HydroExplorer.View"
+      mc:Ignorable="d">
+
+    <Grid Background="{StaticResource BackgroundBrushMed}">
+
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="1*"/>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="Auto"/>
+        </Grid.ColumnDefinitions>
+
+        <!-- Map Pane (the same persistent map as the 1D RAS tab) -->
+        <ContentControl x:Name="MapContainer" Grid.Column="0" Margin="2,2,0,2"/>
+
+        <GridSplitter Grid.Column="1" Width="5" 
+                      ResizeBehavior="PreviousAndNext"
+                      Background="{StaticResource DividerBrush}"
+                      ShowsPreview="False"/>
+
+        <!-- Profile / reference line tables -->
+        <view:Lines2DTableView Grid.Column="2"/>
+
+    </Grid>
+</UserControl>

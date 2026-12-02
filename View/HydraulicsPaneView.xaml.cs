@@ -146,20 +146,16 @@ namespace HydroExplorer.View
             if (string.Equals(loadKey, _lastLoadedProjKey, StringComparison.OrdinalIgnoreCase) &&
                 DateTime.UtcNow - _lastLoadedAt < TimeSpan.FromSeconds(2))
             {
-                HydroExplorer.Utils.SwitchTimer.Mark("Hydraulics LoadForProject: duplicate call skipped");
                 return;
             }
             _lastLoadedProjKey = loadKey;
             _lastLoadedAt = DateTime.UtcNow;
 
             _isLoading = true;
-            HydroExplorer.Utils.SwitchTimer.Mark("Hydraulics LoadForProject: begin");
 
             _projPath = PathHelpers.NormalizeProjKey(path);
-            HydroExplorer.Utils.SwitchTimer.Mark("Hydraulics LoadForProject: NormalizeProjKey done");
             _projDir = Directory.Exists(path) ? path : Path.GetDirectoryName(path) ?? string.Empty;
             PopulateHdfComboBox(_projDir);
-            HydroExplorer.Utils.SwitchTimer.Mark("Hydraulics LoadForProject: PopulateHdfComboBox done");
 
             var settings = await _settingsRepo.GetSettingsFresh();
             string projKey = PathHelpers.NormalizeProjKey(path);
@@ -191,7 +187,6 @@ namespace HydroExplorer.View
                 }
 
                 cboxPlanNameA.SelectedItem = planNameA;
-                HydroExplorer.Utils.SwitchTimer.Mark("Hydraulics LoadForProject: plan A selected");
 
                 var allFiles = (cboxPlanNameA.Tag as List<string>) ?? [];
                 UpdateHdfPathB(allFiles, hdfPathAToExclude, planNameB);
@@ -206,12 +201,15 @@ namespace HydroExplorer.View
                 txtBoxHdfPathB.Text = Path.GetFileName(planBPath) ?? string.Empty;
 
                 UpdateModelDimensions(planAPath);
-                HydroExplorer.Utils.SwitchTimer.Mark("Hydraulics LoadForProject: UpdateModelDimensions done");
 
-                if (!string.IsNullOrEmpty(planAPath) && File.Exists(planAPath))
+                if (_modelDims == ModelDimensions.TwoDOnly)
+                {
+                    // 2D models have no steady profiles — nothing to list.
+                    cboxProfiles.ItemsSource = null;
+                }
+                else if (!string.IsNullOrEmpty(planAPath) && File.Exists(planAPath))
                 {
                     var profiles = await Task.Run(() => HecRasHdfReader.GetProfileNames(planAPath));
-                    HydroExplorer.Utils.SwitchTimer.Mark("Hydraulics LoadForProject: GetProfileNames done");
                     cboxProfiles.ItemsSource = profiles;
                     SelectDefaultProfile(profiles, savedProName);
                 }
@@ -237,10 +235,8 @@ namespace HydroExplorer.View
 
             if (cboxProfiles.SelectedItem is string selectedProfile)
                 EventBus.PublishProfileChanged(selectedProfile);
-            HydroExplorer.Utils.SwitchTimer.Mark("Hydraulics LoadForProject: events published");
 
             await SaveSettings();
-            HydroExplorer.Utils.SwitchTimer.Mark("Hydraulics LoadForProject: done");
         }
 
 
@@ -277,7 +273,11 @@ namespace HydroExplorer.View
 
                     UpdateModelDimensions(proj.HdfPathA);
 
-                    if (!string.IsNullOrEmpty(proj.HdfPathA) && File.Exists(proj.HdfPathA))
+                    if (_modelDims == ModelDimensions.TwoDOnly)
+                    {
+                        cboxProfiles.ItemsSource = null; // no steady profiles in 2D
+                    }
+                    else if (!string.IsNullOrEmpty(proj.HdfPathA) && File.Exists(proj.HdfPathA))
                     {
                         var profiles = HecRasHdfReader.GetProfileNames(proj.HdfPathA);
                         cboxProfiles.ItemsSource = profiles;
@@ -361,7 +361,7 @@ namespace HydroExplorer.View
 
         private void UpdateModelDimensions(string? planAPath)
         {
-            // Every exit path funnels through here so subscribers (RAS Tables
+            // Every exit path funnels through here so subscribers (1D RAS
             // guard, 2D map layer) always hear about the final value, not just
             // the "successfully resolved" case.
             void Finish()
@@ -388,6 +388,34 @@ namespace HydroExplorer.View
             }
             _lastModelDimsPlanPath = planAPath;
 
+            // Known already (memory, or stored ModelKind in the project JSON found by
+            // folder + plan name - doesn't depend on _projPath being set yet)?
+            if (ModelDimensionsStore.TryGetKnown(planAPath, out var knownDims) && knownDims != ModelDimensions.Unknown)
+            {
+                _modelDims = knownDims;
+                _lastModelDimsResult = knownDims;
+                Finish();
+                return;
+            }
+
+            // Already worked out for this plan in an earlier session? It's in the
+            // project JSON - don't open the HDF again.
+            try
+            {
+                var settings = Task.Run(() => _settingsRepo.GetSettings()).GetAwaiter().GetResult();
+                if (ModelDimensionsStore.TryGet(settings, _projPath, planAPath, out var stored))
+                {
+                    _modelDims = stored;
+                    _lastModelDimsResult = stored;
+                    Finish();
+                    return;
+                }
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"UpdateModelDimensions: reading stored model type failed: {ex.Message}");
+            }
+
             string? geomHdf = HecRasPrjReader.ResolveGeomHdf(planAPath);
 
             if (geomHdf == null)
@@ -402,14 +430,11 @@ namespace HydroExplorer.View
 
             var (has1D, has2D) = HecRasHdfReader.GetModelDimensions(geomHdf);
 
-            _modelDims = (has1D, has2D) switch
-            {
-                (true, true) => ModelDimensions.Mixed,
-                (false, true) => ModelDimensions.TwoDOnly,
-                (true, false) => ModelDimensions.OneDOnly,
-                _ => ModelDimensions.Unknown
-            };
+            _modelDims = ModelDimensionsStore.FromFlags(has1D, has2D);
             _lastModelDimsResult = _modelDims;
+
+            // Remember it in the project JSON so everything else (and the next session) knows.
+            _ = ModelDimensionsStore.SaveAsync(_settingsRepo, _projPath, planAPath, _modelDims);
 
             //System.Diagnostics.Debug.WriteLine(
             //    $"UpdateModelDimensions: plan='{Path.GetFileName(planAPath)}' geom='{Path.GetFileName(geomHdf)}' → {_modelDims}");
@@ -459,20 +484,25 @@ namespace HydroExplorer.View
         }
 
         private const string TwoDOnlyWarningMessage =
-            "This plan is a 2D model — RAS Tables show 1D cross-section results, which aren't " +
-            "available here. See the Map tab for 2D cell results (max WSE, depth, velocity).";
+            "This plan is a 2D model — the 1D RAS tab shows 1D cross-section results, which aren't " +
+            "available here. See the 2D RAS tab for profile and reference lines.";
 
         private void UpdateProfileWarningVisibility()
         {
-            bool onRasTables = ViewModel.TabItem.TabControlViewModel.CurrentTopTab == "RAS Tables";
+            bool onRasTables = ViewModel.TabItem.TabControlViewModel.CurrentTopTab == "1D RAS";
 
             // 2D-only plans have no 1D profiles/cross-sections at all — disable the
             // profile picker rather than let it show stale or empty 1D data, and
             // explain why on the tab where that would otherwise be confusing.
-            if (_modelDims == ModelDimensions.TwoDOnly)
+            // 2D plans have no 1D profiles — hide the picker entirely.
+            bool twoDOnly = _modelDims == ModelDimensions.TwoDOnly;
+            var vis = twoDOnly ? Visibility.Collapsed : Visibility.Visible;
+            lblProfile.Visibility = vis;
+            cboxProfiles.Visibility = vis;
+            if (twoDOnly)
             {
                 cboxProfiles.IsEnabled = false;
-                txtProfileWarning.Text = onRasTables ? TwoDOnlyWarningMessage : string.Empty;
+                txtProfileWarning.Text = string.Empty;
                 return;
             }
 

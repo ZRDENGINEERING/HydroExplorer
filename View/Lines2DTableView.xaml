@@ -1,0 +1,69 @@
+<UserControl x:Class="HydroExplorer.View.Lines2DTableView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" 
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008" 
+             mc:Ignorable="d" 
+             d:DesignHeight="600" d:DesignWidth="330">
+
+    <UserControl.Resources>
+        <Style x:Key="CenterStyle2D" TargetType="TextBlock">
+            <Setter Property="HorizontalAlignment" Value="Center"/>
+            <Setter Property="TextAlignment" Value="Center"/>
+        </Style>
+
+        <!-- Check box that commits on click (a DataGridCheckBoxColumn needs a second click). -->
+        <DataTemplate x:Key="CheckTemplate">
+            <CheckBox IsChecked="{Binding IsChecked, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                      HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </DataTemplate>
+    </UserControl.Resources>
+
+    <Grid Background="#181818" Width="330">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="30"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+
+        <TextBlock Text="HEC-RAS 2D LINES"
+                   FontSize="14" FontWeight="Bold"
+                   Foreground="#925353"
+                   VerticalAlignment="Center"
+                   Margin="10,0,0,0"/>
+
+        <TextBlock Grid.Row="1" Text="PROFILE LINES" FontSize="9" FontWeight="Bold"
+                   Foreground="{StaticResource ForegroundBrushDark}" Margin="10,4,0,2"/>
+
+        <DataGrid x:Name="dgProfile" Grid.Row="2"
+                  AutoGenerateColumns="False" CanUserAddRows="False" IsReadOnly="False"
+                  ItemsSource="{Binding ProfileLines}">
+            <DataGrid.Columns>
+                <DataGridTemplateColumn Header="Show" Width="45" CellTemplate="{StaticResource CheckTemplate}"/>
+                <DataGridTextColumn Header="Name" Binding="{Binding Name}" Width="*" IsReadOnly="True"/>
+                <DataGridTextColumn Header="2D Area" Binding="{Binding Area}" Width="90" IsReadOnly="True"
+                                    Foreground="Gray" ElementStyle="{StaticResource CenterStyle2D}"/>
+                <DataGridTextColumn Header="Length" Binding="{Binding Length, StringFormat=N0}" Width="60" IsReadOnly="True"
+                                    Foreground="Gray" ElementStyle="{StaticResource CenterStyle2D}"/>
+            </DataGrid.Columns>
+        </DataGrid>
+
+        <TextBlock Grid.Row="3" Text="REFERENCE LINES" FontSize="9" FontWeight="Bold"
+                   Foreground="{StaticResource ForegroundBrushDark}" Margin="10,8,0,2"/>
+
+        <DataGrid x:Name="dgReference" Grid.Row="4"
+                  AutoGenerateColumns="False" CanUserAddRows="False" IsReadOnly="False"
+                  ItemsSource="{Binding ReferenceLines}">
+            <DataGrid.Columns>
+                <DataGridTemplateColumn Header="Show" Width="45" CellTemplate="{StaticResource CheckTemplate}"/>
+                <DataGridTextColumn Header="Name" Binding="{Binding Name}" Width="*" IsReadOnly="True"/>
+                <DataGridTextColumn Header="2D Area" Binding="{Binding Area}" Width="90" IsReadOnly="True"
+                                    Foreground="Gray" ElementStyle="{StaticResource CenterStyle2D}"/>
+                <DataGridTextColumn Header="Length" Binding="{Binding Length, StringFormat=N0}" Width="60" IsReadOnly="True"
+                                    Foreground="Gray" ElementStyle="{StaticResource CenterStyle2D}"/>
+            </DataGrid.Columns>
+        </DataGrid>
+    </Grid>
+</UserControl>

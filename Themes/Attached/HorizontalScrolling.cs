@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Security;
@@ -115,8 +116,9 @@ namespace HydroExplorer.Themes.Attached
         }
 
         /// <summary>
-        /// Finds the first descendant of type T (breadth-first, so the nearest match wins). A
-        /// ContentControl's Content is searched too, as it may not be in the visual tree yet.
+        /// Finds the first descendant of type <typeparamref name="T"/> (breadth-first, so the
+        /// nearest match wins). A ContentControl's Content is searched too, as it may not be
+        /// in the visual tree yet.
         /// </summary>
         public static T? FindVisualChild<T>(DependencyObject? root, bool includeSelf = true) where T : class
         {
@@ -150,3 +152,4 @@ namespace HydroExplorer.Themes.Attached
             return null;
         }
     }
+}
